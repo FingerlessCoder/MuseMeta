@@ -166,6 +166,7 @@ fun NavGraph(navController: NavHostController, modifier: Modifier = Modifier) {
 
         composable(Screen.Settings.route) {
             SettingsScreen(
+                onBack = { navController.popBackStack() },
                 onNavigateToScan = { navController.navigate(Screen.Scan.route) },
                 onNavigateToDirectoryPicker = { navController.navigate(Screen.DirectoryPicker.route) }
             )

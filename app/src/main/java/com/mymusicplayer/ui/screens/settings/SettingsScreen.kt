@@ -4,11 +4,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.*
@@ -49,6 +49,7 @@ private fun withSortDir(field: String, desc: Boolean): String =
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
+    onBack: () -> Unit = {},
     onNavigateToScan: () -> Unit = {},
     onNavigateToDirectoryPicker: () -> Unit = {},
     viewModel: SettingsViewModel = koinViewModel()
@@ -61,91 +62,107 @@ fun SettingsScreen(
         topBar = {
             TopAppBar(
                 title = { Text("Settings", fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
             )
         },
-        containerColor = MaterialTheme.colorScheme.background
+        containerColor = MaterialTheme.colorScheme.background,
+        // MainScreen's outer Scaffold already offsets the whole NavHost by the system bars, and
+        // its only bottom bar (MiniPlayerBar) carries the navigation bar inset itself. Applying
+        // the default system bar insets here as well subtracted them a second time, so the body
+        // was pushed down twice and its height shrank with the bottom bar.
+        contentWindowInsets = WindowInsets(0, 0, 0, 0)
     ) { padding ->
-        Column(
-            modifier = Modifier.padding(padding).fillMaxSize()
-                .verticalScroll(rememberScrollState()).padding(16.dp),
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(padding),
+            contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 48.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            SectionHeader("Library")
-            SettingCard {
-                SettingRow(Icons.Default.Refresh, "Rescan Library",
-                    if (state.scanDirectoryPath.isNotBlank()) "Custom directory" else "Scan for new and removed files",
-                    onClick = onNavigateToScan)
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                ScanDirectorySetting(state.scanDirectoryPath, { viewModel.setScanDirectoryPath(it) },
-                    { viewModel.clearScanDirectoryPath() }, onNavigateToDirectoryPicker)
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                ScanFilterSetting(state.scanMinFileSizeKb, state.scanMinDurationSec,
-                    { viewModel.setScanMinFileSize(it) }, { viewModel.setScanMinDuration(it) })
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                DefaultSortSetting(
-                    currentSort = state.sortMode,
-                    onSelect = { viewModel.setSortMode(it) }
-                )
-            }
-
-            SectionHeader("Playback")
-            SettingCard {
-                SleepTimerSetting(
-                    remainingSeconds = state.sleepTimerRemainingSeconds,
-                    onSelect = { viewModel.setSleepTimer(it) }
-                )
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                SettingRow(
-                    icon = Icons.Default.GraphicEq,
-                    title = "Equalizer",
-                    subtitle = (if (state.equalizerEnabled) "On" else "Off") + " \u00b7 " + state.equalizerPreset,
-                    trailing = {
-                        Switch(
-                            checked = state.equalizerEnabled,
-                            onCheckedChange = { viewModel.setEqualizerEnabled(it) }
-                        )
-                    },
-                    onClick = { showEqualizer = true }
-                )
-            }
-
-            SectionHeader("Appearance")
-            SettingCard {
-                SettingRow(Icons.Default.DarkMode, "AMOLED Black Theme",
-                    if (state.amoledBlackTheme) "Pure black for AMOLED screens" else "Dark gray theme",
-                    trailing = {
-                        Switch(checked = state.amoledBlackTheme, onCheckedChange = { viewModel.setAmoledBlackTheme(it) })
-                    })
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                AccentColorPicker(
-                    selectedIndex = state.accentColorIndex,
-                    onSelect = { viewModel.setAccentColorIndex(it) }
-                )
-            }
-
-            SectionHeader("About")
-            SettingCard {
-                SettingRow(Icons.Default.Person, "FingerlessCoder", "Developer")
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                val ctx = LocalContext.current
-                val versionName = remember {
-                    try {
-                        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?"
-                    } catch (_: Exception) { "?" }
+            item(key = "header_library") { SectionHeader("Library") }
+            item(key = "card_library") {
+                SettingCard {
+                    SettingRow(Icons.Default.Refresh, "Rescan Library",
+                        if (state.scanDirectoryPath.isNotBlank()) "Custom directory" else "Scan for new and removed files",
+                        onClick = onNavigateToScan)
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ScanDirectorySetting(state.scanDirectoryPath, { viewModel.setScanDirectoryPath(it) },
+                        { viewModel.clearScanDirectoryPath() }, onNavigateToDirectoryPicker)
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ScanFilterSetting(state.scanMinFileSizeKb, state.scanMinDurationSec,
+                        { viewModel.setScanMinFileSize(it) }, { viewModel.setScanMinDuration(it) })
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    DefaultSortSetting(
+                        currentSort = state.sortMode,
+                        onSelect = { viewModel.setSortMode(it) }
+                    )
                 }
-                SettingRow(Icons.Default.Info, "MuseMeta", "Version $versionName")
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                SettingRow(Icons.AutoMirrored.Filled.OpenInNew, "GitHub",
-                    "github.com/FingerlessCoder",
-                    onClick = {
-                        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW,
-                            android.net.Uri.parse("https://github.com/FingerlessCoder"))
-                        ctx.startActivity(intent)
-                    })
             }
 
-            Spacer(Modifier.height(32.dp))
+            item(key = "header_playback") { SectionHeader("Playback") }
+            item(key = "card_playback") {
+                SettingCard {
+                    SleepTimerSetting(
+                        remainingSeconds = state.sleepTimerRemainingSeconds,
+                        onSelect = { viewModel.setSleepTimer(it) }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SettingRow(
+                        icon = Icons.Default.GraphicEq,
+                        title = "Equalizer",
+                        subtitle = (if (state.equalizerEnabled) "On" else "Off") + " \u00b7 " + state.equalizerPreset,
+                        trailing = {
+                            Switch(
+                                checked = state.equalizerEnabled,
+                                onCheckedChange = { viewModel.setEqualizerEnabled(it) }
+                            )
+                        },
+                        onClick = { showEqualizer = true }
+                    )
+                }
+            }
+
+            item(key = "header_appearance") { SectionHeader("Appearance") }
+            item(key = "card_appearance") {
+                SettingCard {
+                    SettingRow(Icons.Default.DarkMode, "AMOLED Black Theme",
+                        if (state.amoledBlackTheme) "Pure black for AMOLED screens" else "Dark gray theme",
+                        trailing = {
+                            Switch(checked = state.amoledBlackTheme, onCheckedChange = { viewModel.setAmoledBlackTheme(it) })
+                        })
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    AccentColorPicker(
+                        selectedIndex = state.accentColorIndex,
+                        onSelect = { viewModel.setAccentColorIndex(it) }
+                    )
+                }
+            }
+
+            item(key = "header_about") { SectionHeader("About") }
+            item(key = "card_about") {
+                SettingCard {
+                    SettingRow(Icons.Default.Person, "FingerlessCoder", "Developer")
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    val ctx = LocalContext.current
+                    val versionName = remember {
+                        try {
+                            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?"
+                        } catch (_: Exception) { "?" }
+                    }
+                    SettingRow(Icons.Default.Info, "MuseMeta", "Version $versionName")
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SettingRow(Icons.AutoMirrored.Filled.OpenInNew, "GitHub",
+                        "github.com/FingerlessCoder",
+                        onClick = {
+                            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse("https://github.com/FingerlessCoder"))
+                            ctx.startActivity(intent)
+                        })
+                }
+            }
         }
 
         if (showEqualizer) {
