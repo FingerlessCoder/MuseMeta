@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
+import com.mymusicplayer.data.artwork.ArtworkStore
 import com.mymusicplayer.data.db.dao.AlbumDao
 import java.io.File
 import com.mymusicplayer.data.db.dao.ArtistDao
@@ -24,6 +25,7 @@ import com.mymusicplayer.data.scanner.ScanRepository
 import com.mymusicplayer.domain.model.Album
 import com.mymusicplayer.domain.model.Artist
 import com.mymusicplayer.domain.model.Track
+import com.mymusicplayer.domain.search.SearchMatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -46,7 +48,38 @@ class MusicRepositoryImpl(
     }
 
     override fun searchTracks(query: String): Flow<List<Track>> {
-        return trackDao.searchTracks(query).map { entities -> mapTracksBulk(entities) }
+        return trackDao.getAllTracks("name").map { entities ->
+            val tracks = mapTracksBulk(entities)
+            if (query.isBlank()) {
+                tracks
+            } else {
+                SearchMatcher.rank(tracks, query) { trackSearchText(it) }
+            }
+        }
+    }
+
+    /**
+     * Builds the searchable text for a track. Kept in sync with the identical builder in
+     * SearchResultsViewModel (which filters its in-memory snapshot with the same matcher).
+     */
+    private fun trackSearchText(track: Track): String = buildString {
+        append(track.title)
+        if (track.artists.isNotEmpty()) {
+            append(' ')
+            append(track.artists.joinToString(" ") { it.name })
+        }
+        track.album?.let {
+            append(' ')
+            append(it.title)
+        }
+        track.album?.albumArtist?.let {
+            append(' ')
+            append(it)
+        }
+        track.rawArtistTag?.let {
+            append(' ')
+            append(it)
+        }
     }
 
     override fun getSmartSortedTracks(): Flow<List<Track>> {
@@ -81,7 +114,7 @@ class MusicRepositoryImpl(
                     title = entity.title,
                     albumArtist = entity.albumArtist,
                     year = entity.year,
-                    artPath = entity.artPath,
+                    artPath = artPathFor(entity.id),
                     trackCount = 0,
                     totalDuration = 0
                 )
@@ -97,7 +130,7 @@ class MusicRepositoryImpl(
                     title = entity.title,
                     albumArtist = entity.albumArtist,
                     year = entity.year,
-                    artPath = entity.artPath,
+                    artPath = artPathFor(entity.id),
                     trackCount = 0,
                     totalDuration = 0
                 )
@@ -113,11 +146,22 @@ class MusicRepositoryImpl(
                     title = it.title,
                     albumArtist = it.albumArtist,
                     year = it.year,
-                    artPath = it.artPath
+                    artPath = artPathFor(it.id)
                 )
             }
         }
     }
+
+    /**
+     * Resolves cover art at READ time from the album id, never from the persisted
+     * `albums.art_path` column.
+     *
+     * That column historically held absolute `cacheDir` paths, which the OS may
+     * delete at any moment — leaving the DB full of dead paths and the UI with no
+     * covers at all. Deriving here means a stale row can never reach the UI, and
+     * the column is now vestigial (kept only so older data is not lost).
+     */
+    private fun artPathFor(albumId: Long): String? = ArtworkStore.albumArtPath(context, albumId)
 
     override fun getAllArtists(): Flow<List<Artist>> {
         return artistDao.getAllArtistsWithCounts().map { entities ->
@@ -216,16 +260,32 @@ class MusicRepositoryImpl(
             }
 
             if (result is WriteResult.Success) {
-                // Update cache and DB
-                val artDir = File(context.cacheDir, "album_art")
-                artDir.mkdirs()
-                val artFile = File(artDir, "$albumId.jpg")
+                // Durable store, not cacheDir — the OS can purge cacheDir, which
+                // would silently orphan this cover.
+                val artFile = ArtworkStore.albumArtFile(context, albumId)
                 artFile.writeBytes(resized)
                 albumDao.updateAlbumArt(albumId, artFile.absolutePath)
+                evictArtworkImageCache()
+                ArtworkStore.bumpGeneration()
             }
 
             result
         }
+    }
+
+    /**
+     * Drops Coil's in-memory cache after art is rewritten in place.
+     *
+     * The file path does not change, so a decode of the previous artwork could
+     * otherwise keep being served for every row using this cover. Coil 2 already
+     * folds `File.lastModified` into the memory cache key (see
+     * `addLastModifiedToFileCacheKey` in MusicPlayerApp), which makes stale
+     * entries unreachable; clearing is the belt to that braces, and replacing
+     * art is a rare user action so the re-decode costs nothing.
+     */
+    private fun evictArtworkImageCache() {
+        runCatching { coil.Coil.imageLoader(context).memoryCache?.clear() }
+            .onFailure { Log.w("MusicRepository", "Failed to evict Coil image cache", it) }
     }
 
     override suspend fun editTrackMetadata(
@@ -502,7 +562,7 @@ class MusicRepositoryImpl(
                         title = album.title,
                         albumArtist = album.albumArtist,
                         year = album.year,
-                        artPath = album.artPath
+                        artPath = artPathFor(album.id)
                     )
                 },
                 duration = entity.duration,

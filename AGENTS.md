@@ -79,6 +79,7 @@ com.mymusicplayer
 │   │   ├── converter/          Room TypeConverters
 │   │   └── AppDatabase.kt      Room DB (version 1, exportSchema=true)
 │   ├── preferences/            SettingsDataStore (DataStore Preferences)
+│   ├── artwork/                ArtworkStore — durable album/artist art paths + generation signal
 │   └── scanner/                MediaStoreScanner, FileSystemScanner, MetadataParser, ScanRepository
 ├── di/
 │   ├── AppModule.kt            Koin module: repos, controllers, VMs
@@ -139,9 +140,33 @@ Both foreground service types are correctly declared on their `<service>` elemen
 
 - **Hybrid**: MediaStore query (fast, has embedded metadata) + filesystem scan (API 29 only, supplement)
 - Parallel parsing: 4 concurrent parsers (`PARALLEL_PARSERS` = 4)
-- Album art extraction: jAudiotagger first, `MediaMetadataRetriever` fallback → cached to `cacheDir/album_art/{albumId}.jpg`
-- Album dedup: merges by lowercase title, keeps highest ID
+- Album art extraction: jAudiotagger first, `MediaMetadataRetriever` fallback → downscaled to ~512px JPEG and written to the durable artwork store (see Artwork below)
+- Album dedup: merges by lowercase title, keeps highest ID; the merge returns an `oldAlbumId -> survivorId` remap so art extraction runs against surviving ids
 - Artist parsing handles: `feat.`, `ft.`, `&`, `/`, `,`, `;`, `and` — deduplicates
+
+## Artwork (album + artist images)
+
+- **Store**: `data/artwork/ArtworkStore.kt` is the single source of truth for art paths —
+  `noBackupFilesDir/artwork/album_art/{albumId}.jpg` and `noBackupFilesDir/artwork/artist_art/{artistId}.jpg`
+  (plus `{artistId}.none` negative markers).
+- **Why not `cacheDir`**: absolute `cacheDir` paths used to be persisted in `albums.art_path`. The OS,
+  "Clear cache" and storage cleaners can purge `cacheDir` at any time while the DB survives, so every
+  cover broke at once and incremental scans never re-extracted them. `noBackupFilesDir` is durable and
+  excluded from cloud backup (so multi-MB art is never uploaded to Drive).
+- **Read-time derivation**: `albums.art_path` is now **vestigial**. `MusicRepositoryImpl` derives
+  `artPath` from the album id via `ArtworkStore.albumArtPath(context, id)` in `getAllAlbums`,
+  `getAllAlbums(sort)`, `getAlbumById` and `mapTracksBulk` — a stale DB path can never reach the UI.
+  `ArtistImageFetcher` resolves artist art through the store too.
+- **Self-heal**: `ScanRepository.reconcileMissingArt()` re-extracts art for every album whose file is
+  missing (ignoring scan size/duration filters) and bumps `ArtworkStore.generation`. `MusicPlayerApp`
+  runs `ArtworkStore.migrateFromCacheIfNeeded()` (one-shot copy out of the old `cacheDir` layout) then
+  `reconcileMissingArt()` once per process on `Dispatchers.IO`.
+- **Cache invalidation**: `ArtworkStore.generation` is a `StateFlow<Int>` bumped whenever files change;
+  `HomeViewModel` folds it into the artist-art memo version so memoized paths stop being handed out
+  after a purge/re-extract. Coil keys local `File` data by path + `lastModified`, and
+  `MusicRepositoryImpl.updateAlbumArt()` clears Coil's memory cache after rewriting art in place.
+  Coil's `DiskCache` (256 MB, `cacheDir/coil_disk_cache`) is untouched by all this — a purge there only
+  costs a re-decode.
 
 ## Player System
 

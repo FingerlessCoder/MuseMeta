@@ -3,6 +3,7 @@ package com.mymusicplayer.data.network
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import com.mymusicplayer.data.artwork.ArtworkStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -82,23 +83,19 @@ class ArtistImageFetcher(private val context: Context) {
         private val json = Json { ignoreUnknownKeys = true }
     }
 
-    private fun getArtistArtDir(): File {
-        val dir = File(context.cacheDir, "artist_art")
-        if (!dir.exists()) dir.mkdirs()
-        return dir
-    }
+    /**
+     * Artist art now lives in the durable [ArtworkStore] (`noBackupFilesDir`),
+     * not `cacheDir`: absolute artist paths are handed to the UI, and a cache
+     * purge used to delete every artist image mid-session.
+     */
+    fun getArtistArtFile(artistId: Long): File = ArtworkStore.artistArtFile(context, artistId)
 
-    fun getArtistArtFile(artistId: Long): File {
-        return File(getArtistArtDir(), "${artistId}.jpg")
-    }
-
-    private fun getNoImageMarker(artistId: Long): File {
-        return File(getArtistArtDir(), "${artistId}.none")
-    }
+    private fun getNoImageMarker(artistId: Long): File =
+        ArtworkStore.artistNoImageMarker(context, artistId)
 
     private fun markNoImage(artistId: Long) {
         try {
-            getNoImageMarker(artistId).createNewFile()
+            if (getNoImageMarker(artistId).createNewFile()) ArtworkStore.bumpGeneration()
         } catch (_: Exception) {
         }
     }
@@ -106,6 +103,7 @@ class ArtistImageFetcher(private val context: Context) {
     fun clearArtistArt(artistId: Long) {
         getArtistArtFile(artistId).delete()
         getNoImageMarker(artistId).delete()
+        ArtworkStore.bumpGeneration()
     }
 
     /** Fetch JSON text from a URL with common headers. */
@@ -213,6 +211,7 @@ class ArtistImageFetcher(private val context: Context) {
             }
             imgConn.disconnect()
             _updates.value += 1
+            ArtworkStore.bumpGeneration()
 
             val total = System.currentTimeMillis() - t0
             Log.d(TAG, "Downloaded artist image for '$artistName' to ${cachedFile.absolutePath} in ${total}ms")
@@ -235,6 +234,7 @@ class ArtistImageFetcher(private val context: Context) {
             }
             getNoImageMarker(artistId).delete()
             _updates.value += 1
+            ArtworkStore.bumpGeneration()
             Log.d(TAG, "Saved manual image for artist $artistId to ${file.absolutePath}")
             file.absolutePath
         } catch (e: Exception) {

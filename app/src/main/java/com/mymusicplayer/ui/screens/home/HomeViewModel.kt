@@ -3,6 +3,7 @@ package com.mymusicplayer.ui.screens.home
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mymusicplayer.data.audio.MusicPlayerController
+import com.mymusicplayer.data.artwork.ArtworkStore
 import com.mymusicplayer.data.db.dao.PlaylistDao
 import com.mymusicplayer.data.db.entity.PlaylistEntity
 import com.mymusicplayer.data.network.ArtistImageFetcher
@@ -79,6 +80,20 @@ class HomeViewModel(
     private var lastArtMap: Map<Long, String?> = emptyMap()
     private var avatarPrefetchStarted = false
 
+    /**
+     * Version of the artist-art files on disk.
+     *
+     * Both counters only ever increase, so their sum changes whenever either
+     * does: [ArtistImageFetcher.updates] for images the fetcher downloaded and
+     * [ArtworkStore.generation] for anything written/deleted by the store (album
+     * art re-extracted, reconcile pass, artist art cleared). Without the latter
+     * the memo below kept returning absolute paths to files that no longer exist.
+     */
+    private val artMapVersion: Flow<Int> = combine(
+        artistImageFetcher.updates,
+        ArtworkStore.generation
+    ) { fetcherUpdates, artworkGeneration -> fetcherUpdates + artworkGeneration }
+
     private fun buildArtistArtMap(
         artists: List<Artist>,
         tracks: List<Track>,
@@ -90,8 +105,10 @@ class HomeViewModel(
             return lastArtMap
         }
         val map = artists.associate { artist ->
-            val spotifyFile = artistImageFetcher.getArtistArtFile(artist.id)
-            val artPath = if (spotifyFile.exists()) spotifyFile.absolutePath
+            // Durable artist store; fall back to the track's album cover (also
+            // derived at read time from the album id).
+            val artistFile = artistImageFetcher.getArtistArtFile(artist.id)
+            val artPath = if (artistFile.exists()) artistFile.absolutePath
             else tracks
                 .firstOrNull { track -> track.artists.any { it.id == artist.id } && track.album?.artPath != null }
                 ?.album?.artPath
@@ -149,7 +166,7 @@ class HomeViewModel(
             }.combine(sortState) { contentAndScan: Pair<CombinedContent, Boolean>, sort: HomeSortState ->
                 val (content, scanDone) = contentAndScan
                 Triple(content, scanDone, sort)
-            }.combine(artistImageFetcher.updates) { contentScanSort: Triple<CombinedContent, Boolean, HomeSortState>, artVersion: Int ->
+            }.combine(artMapVersion) { contentScanSort: Triple<CombinedContent, Boolean, HomeSortState>, artVersion: Int ->
                 val (content, scanDone, sort) = contentScanSort
                 val hasContent = content.tracks.isNotEmpty() || content.albums.isNotEmpty()
                 val genre = _uiState.value.genreFilter

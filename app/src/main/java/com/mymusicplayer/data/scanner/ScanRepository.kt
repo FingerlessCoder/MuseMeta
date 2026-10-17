@@ -5,6 +5,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import com.mymusicplayer.data.artwork.ArtworkStore
 import com.mymusicplayer.data.db.dao.AlbumDao
 import com.mymusicplayer.data.db.dao.ArtistDao
 import com.mymusicplayer.data.db.dao.TrackDao
@@ -275,89 +276,148 @@ class ScanRepository(
         }
 
         artistDao.deleteOrphanedArtists()
-        mergeDuplicateAlbums()
+        val remap = mergeDuplicateAlbums()
 
-        extractAlbumArt(firstTrackPerAlbum)
-    }
-
-    /**
-     * Remove all previously cached album art files.
-     * Called at the start of each scan so stale/ orphaned art
-     * from old scans doesn't show for albums that no longer exist.
-     */
-    private fun clearAlbumArtCache() {
-        val artDir = File(context.cacheDir, "album_art")
-        if (artDir.exists()) {
-            artDir.listFiles()?.forEach { file ->
-                if (file.isFile && file.name.endsWith(".jpg")) {
-                    file.delete()
-                }
+        // mergeDuplicateAlbums() deletes the duplicate rows, so the album ids
+        // collected during the track pass may no longer exist. Re-key the map
+        // onto the surviving ids BEFORE extracting, otherwise the album that
+        // actually holds the tracks never gets its art.
+        val remapped = if (remap.isEmpty()) {
+            firstTrackPerAlbum
+        } else {
+            firstTrackPerAlbum.entries.associate { (albumId, info) ->
+                (remap[albumId] ?: albumId) to info
             }
         }
+
+        extractAlbumArt(remapped)
     }
 
     private suspend fun extractAlbumArt(albumTrackMap: Map<Long, Pair<String, Uri>>) {
-        val artDir = File(context.cacheDir, "album_art")
-        artDir.mkdirs()
-
         for ((albumId, trackInfo) in albumTrackMap) {
-            if (albumId == 0L) continue
             val (filePath, fileUri) = trackInfo
-            try {
-                val album = albumDao.getAlbumByIdOnce(albumId) ?: continue
-
-                if (album.albumArtist == null) {
-                    // Attempt to fill in albumArtist from first track's metadata.
-                    // If jAudiotagger can't read the file (scoped storage on API 30+),
-                    // this returns null — that's OK, we skip the artist update
-                    // but still proceed to art extraction below.
-                    val meta = metadataParser.parse(filePath, extractAlbumArt = false)
-                    if (meta != null) {
-                        val firstArtist = meta.artists.firstOrNull()
-                        if (firstArtist != null) {
-                            albumDao.updateAlbumArtist(albumId, firstArtist)
-                        }
-                    }
-                }
-
-                if (album.artPath == null || !File(album.artPath).exists()) {
-                    var bytes: ByteArray? = null
-                    // Try jAudiotagger first (handles most standard embedded art)
-                    val meta = metadataParser.parse(filePath, extractAlbumArt = true)
-                    if (meta != null) {
-                        bytes = meta.albumArtBytes
-                    }
-                    // Fallback to Android MediaMetadataRetriever (wider format support, scoped-storage compatible)
-                    if (bytes == null) {
-                        bytes = extractArtWithMediaRetriever(filePath, fileUri)
-                    }
-                    if (bytes != null) {
-                        val resized = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { bmp ->
-                            val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                            val scale = (512f / maxOf(opts.outWidth, opts.outHeight, 1)).coerceAtMost(1f)
-                            val out = java.io.ByteArrayOutputStream()
-                            val final = if (scale < 1f) {
-                                android.graphics.Bitmap.createScaledBitmap(bmp, (opts.outWidth * scale).toInt(), (opts.outHeight * scale).toInt(), true)
-                            } else bmp
-                            final.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)
-                            if (final != bmp) final.recycle()
-                            out.toByteArray()
-                        } ?: bytes
-                        val artFile = File(artDir, "${albumId}.jpg")
-                        artFile.writeBytes(resized)
-                        albumDao.updateAlbumArt(albumId, artFile.absolutePath)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to extract for album $albumId", e)
-            }
+            extractArtForAlbum(albumId, filePath, fileUri)
         }
 
-        // Remove cached art for albums that no longer exist in the database.
+        // Remove art for albums that no longer exist in the database.
         // This runs after extraction so existing albums' art is preserved
         // across re-scans (no needlessly re-extracting from audio files).
-        cleanupOrphanedAlbumArt(artDir)
+        cleanupOrphanedAlbumArt(ArtworkStore.albumArtDir(context))
+    }
+
+    /**
+     * Extracts (or repairs) the cover for a single album and writes it into the
+     * durable [ArtworkStore] location.
+     *
+     * Reusable on purpose: [reconcileMissingArt] re-runs it for albums whose
+     * file vanished (e.g. a `cacheDir` purge on a previous version), without
+     * going through a full scan and without the scan's size/duration filters.
+     *
+     * @return true when art was newly written to disk.
+     */
+    suspend fun extractArtForAlbum(albumId: Long, filePath: String, fileUri: Uri?): Boolean {
+        if (albumId == 0L) return false
+        return try {
+            val album = albumDao.getAlbumByIdOnce(albumId) ?: return false
+
+            // `albums.art_path` is vestigial (reads derive the path from the id),
+            // so never leave a path behind that points at nothing.
+            if (album.artPath != null && !ArtworkStore.albumArtExists(context, albumId)) {
+                albumDao.updateAlbumArt(albumId, null)
+            }
+
+            if (album.albumArtist == null) {
+                // Attempt to fill in albumArtist from first track's metadata.
+                // If jAudiotagger can't read the file (scoped storage on API 30+),
+                // this returns null — that's OK, we skip the artist update
+                // but still proceed to art extraction below.
+                val meta = metadataParser.parse(filePath, extractAlbumArt = false)
+                if (meta != null) {
+                    val firstArtist = meta.artists.firstOrNull()
+                    if (firstArtist != null) {
+                        albumDao.updateAlbumArtist(albumId, firstArtist)
+                    }
+                }
+            }
+
+            if (ArtworkStore.albumArtExists(context, albumId)) return false
+
+            // Try jAudiotagger first (handles most standard embedded art)
+            var bytes: ByteArray? = metadataParser.parse(filePath, extractAlbumArt = true)?.albumArtBytes
+            // Fallback to Android MediaMetadataRetriever (wider format support, scoped-storage compatible)
+            if (bytes == null) {
+                bytes = extractArtWithMediaRetriever(filePath, fileUri)
+            }
+            if (bytes == null) return false
+
+            val artFile = ArtworkStore.albumArtFile(context, albumId)
+            artFile.writeBytes(downscaleAlbumArt(bytes))
+
+            // Never advertise art that did not actually land on disk.
+            if (!artFile.isFile || artFile.length() == 0L) {
+                artFile.delete()
+                return false
+            }
+
+            albumDao.updateAlbumArt(albumId, artFile.absolutePath)
+            ArtworkStore.bumpGeneration()
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to extract art for album $albumId", e)
+            false
+        }
+    }
+
+    /**
+     * Re-extracts cover art for every album whose art file is missing from the
+     * durable store, ignoring the scan's min-size/min-duration filters (an
+     * album only reaches the DB through a track that passed them once).
+     *
+     * This is the self-heal for installs whose art was wiped by a `cacheDir`
+     * purge: scans are incremental now, so nothing else would ever recover it.
+     */
+    suspend fun reconcileMissingArt(): Int = withContext(Dispatchers.IO) {
+        var repaired = 0
+        try {
+            val albums = albumDao.getAllAlbumsOnce()
+            for (album in albums) {
+                if (album.id == 0L) continue
+                if (ArtworkStore.albumArtExists(context, album.id)) continue
+                val track = trackDao.getTracksByAlbumOnce(album.id).firstOrNull() ?: continue
+                if (extractArtForAlbum(album.id, track.filePath, null)) repaired++
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "reconcileMissingArt failed after repairing $repaired album(s)", e)
+        }
+        if (repaired > 0) ArtworkStore.bumpGeneration()
+        Log.d(TAG, "reconcileMissingArt repaired $repaired album cover(s)")
+        repaired
+    }
+
+    /** Downscale embedded art to ~512px JPEG so the store stays small. */
+    private fun downscaleAlbumArt(bytes: ByteArray, maxSize: Int = 512): ByteArray {
+        return try {
+            val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            val width = opts.outWidth
+            val height = opts.outHeight
+            val scale = if (width > 0 && height > 0) {
+                (maxSize.toFloat() / maxOf(width, height)).coerceAtMost(1f)
+            } else 1f
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return bytes
+            val final = if (scale < 1f) {
+                android.graphics.Bitmap.createScaledBitmap(
+                    bmp, (width * scale).toInt(), (height * scale).toInt(), true
+                )
+            } else bmp
+            val out = java.io.ByteArrayOutputStream()
+            final.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)
+            if (final != bmp) final.recycle()
+            out.toByteArray()
+        } catch (e: Exception) {
+            Log.w(TAG, "Album art downscale failed; writing original bytes", e)
+            bytes
+        }
     }
 
     /**
@@ -411,21 +471,23 @@ class ScanRepository(
         return artistDao.insertArtist(newArtist)
     }
 
-    private fun extractArtWithMediaRetriever(filePath: String, fileUri: Uri): ByteArray? {
+    private fun extractArtWithMediaRetriever(filePath: String, fileUri: Uri?): ByteArray? {
         // Each attempt gets its own retriever — sharing one across setDataSource calls
         // can cause native crashes (SIGSEGV) on corrupt files since the first partial
         // failure leaves internal native resources in an undefined state.
-        try {
-            val r = MediaMetadataRetriever()
+        if (fileUri != null) {
             try {
-                r.setDataSource(context, fileUri)
-                val art = r.embeddedPicture
-                if (art != null) return art
-            } finally {
-                try { r.release() } catch (_: Exception) {}
+                val r = MediaMetadataRetriever()
+                try {
+                    r.setDataSource(context, fileUri)
+                    val art = r.embeddedPicture
+                    if (art != null) return art
+                } finally {
+                    try { r.release() } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {
+                // URI approach failed — fall through to direct file path
             }
-        } catch (_: Exception) {
-            // URI approach failed — fall through to direct file path
         }
         try {
             val r = MediaMetadataRetriever()
@@ -441,7 +503,13 @@ class ScanRepository(
         }
     }
 
-    private suspend fun mergeDuplicateAlbums() {
+    /**
+     * Merges albums that differ only by case/whitespace in their title.
+     *
+     * @return duplicateId -> survivingId for every deleted album, so callers can
+     * re-key state they captured before the merge (see `writeBatch`).
+     */
+    private suspend fun mergeDuplicateAlbums(): Map<Long, Long> {
         val allAlbums = albumDao.getAllAlbumsOnce()
         val seen = mutableMapOf<String, MutableList<AlbumEntity>>()
 
@@ -450,14 +518,30 @@ class ScanRepository(
             seen.getOrPut(key) { mutableListOf() }.add(album)
         }
 
+        val remap = mutableMapOf<Long, Long>()
         for ((_, duplicates) in seen) {
             if (duplicates.size <= 1) continue
             val sorted = duplicates.sortedByDescending { it.id }
             val keep = sorted.first()
             for (duplicate in sorted.drop(1)) {
+                // Carry the duplicate's cover over to the survivor when it has none,
+                // rather than dropping art that is already extracted.
+                moveArtIfMissing(keep.id, duplicate.id)
                 albumDao.reassignTracksToAlbum(keep.id, duplicate.id)
                 albumDao.deleteAlbumById(duplicate.id)
+                remap[duplicate.id] = keep.id
             }
+        }
+        return remap
+    }
+
+    private fun moveArtIfMissing(keepId: Long, duplicateId: Long) {
+        if (ArtworkStore.albumArtExists(context, keepId)) return
+        val duplicateArt = ArtworkStore.albumArtFile(context, duplicateId)
+        if (!duplicateArt.isFile) return
+        val target = ArtworkStore.albumArtFile(context, keepId)
+        if (runCatching { duplicateArt.renameTo(target) }.getOrDefault(false)) {
+            ArtworkStore.bumpGeneration()
         }
     }
 
