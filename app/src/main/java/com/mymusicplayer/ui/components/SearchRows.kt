@@ -37,15 +37,17 @@ fun highlightText(text: String, query: String): AnnotatedString {
         var i = 0
         while (i < text.length) {
             val idx = lowerText.indexOf(lowerQuery, i)
-            if (idx < 0) {
+            if (idx < 0 || idx >= text.length) {
                 append(text.substring(i))
                 break
             }
             if (idx > i) append(text.substring(i, idx))
+            val end = (idx + query.length).coerceAtMost(text.length)
             withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)) {
-                append(text.substring(idx, idx + query.length))
+                append(text.substring(idx, end))
             }
-            i = idx + query.length
+            if (end <= idx) break
+            i = end
         }
     }
 }
