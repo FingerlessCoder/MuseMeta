@@ -13,6 +13,7 @@ import com.mymusicplayer.data.preferences.SettingsDataStore
 import com.mymusicplayer.domain.model.Track
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +45,38 @@ data class PlaybackState(
     val playbackMode: PlaybackMode = PlaybackMode.LIST
 )
 
+/**
+ * User-initiated playback intents. An optional [MusicPlayerController.commandHandler]
+ * (used by group playback) can intercept these before they reach ExoPlayer.
+ */
+sealed interface PlaybackCommand {
+    data class PlayQueue(
+        val trackPaths: List<String>,
+        val startIndex: Int,
+        val trackIds: List<Long>? = null,
+        val titles: List<String?>? = null,
+        val artists: List<String?>? = null,
+        val albumArtPaths: List<String?>? = null
+    ) : PlaybackCommand
+
+    data object TogglePlayPause : PlaybackCommand
+    data class Seek(val positionMs: Long) : PlaybackCommand
+    data object SkipNext : PlaybackCommand
+    data object SkipPrevious : PlaybackCommand
+    data class JumpToQueueIndex(val index: Int) : PlaybackCommand
+    data object ClearQueue : PlaybackCommand
+}
+
+/** Snapshot of the item currently loaded in ExoPlayer (used by group playback). */
+data class CurrentQueueItem(
+    val index: Int,
+    val trackId: Long,
+    val filePath: String,
+    val title: String?,
+    val artist: String?,
+    val albumArtPath: String?
+)
+
 class MusicPlayerController(
     private val context: Context,
     private val settingsDataStore: SettingsDataStore
@@ -64,6 +97,36 @@ class MusicPlayerController(
     }
 
     private var exoPlayer: ExoPlayer? = null
+
+    /**
+     * Optional gate for group playback. Return true from the handler to consume
+     * the command (the controller then does nothing locally). When no group
+     * session is active the handler returns false and playback behaves normally.
+     */
+    @Volatile
+    var commandHandler: ((PlaybackCommand) -> Boolean)? = null
+
+    /** Notified after ExoPlayer switches media items (auto-advance, skip, …). */
+    @Volatile
+    var onCurrentItemTransition: ((reason: Int) -> Unit)? = null
+
+    private var bypassCommandGate = false
+
+    private fun intercept(command: PlaybackCommand): Boolean {
+        if (bypassCommandGate) return false
+        return commandHandler?.invoke(command) == true
+    }
+
+    /** Runs [block] with the command gate disabled (used to apply group actions). */
+    fun runBypassingGate(block: () -> Unit) {
+        val previous = bypassCommandGate
+        bypassCommandGate = true
+        try {
+            block()
+        } finally {
+            bypassCommandGate = previous
+        }
+    }
 
     private val eqProcessor = GraphicEQProcessor()
     private var audioSettingsJob: Job? = null
@@ -151,6 +214,7 @@ class MusicPlayerController(
 
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     updateState()
+                    onCurrentItemTransition?.invoke(reason)
                 }
 
                 override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
@@ -218,8 +282,22 @@ class MusicPlayerController(
         trackIds: List<Long>? = null,
         titles: List<String?>? = null,
         artists: List<String?>? = null,
-        albumArtPaths: List<String?>? = null
+        albumArtPaths: List<String?>? = null,
+        autoPlay: Boolean = true,
+        startPositionMs: Long = 0L
     ) {
+        if (intercept(
+                PlaybackCommand.PlayQueue(
+                    trackPaths = trackPaths,
+                    startIndex = startIndex,
+                    trackIds = trackIds,
+                    titles = titles,
+                    artists = artists,
+                    albumArtPaths = albumArtPaths
+                )
+            )
+        ) return
+
         val player = exoPlayer ?: return
 
         // Start the foreground service FIRST so MusicService.onCreate() creates the
@@ -270,14 +348,19 @@ class MusicPlayerController(
                 .build()
         }
 
-        player.setMediaItems(mediaItems, startIndex, 0L)
+        player.setMediaItems(mediaItems, startIndex, startPositionMs.coerceAtLeast(0L))
         player.prepare()
-        player.play()
+        if (autoPlay) {
+            player.play()
+        } else {
+            player.pause()
+        }
 
         updateState()
     }
 
     fun togglePlayPause() {
+        if (intercept(PlaybackCommand.TogglePlayPause)) return
         val player = exoPlayer ?: return
         if (player.isPlaying) {
             player.pause()
@@ -293,6 +376,7 @@ class MusicPlayerController(
      * Returns true when a seek was actually issued.
      */
     fun seekTo(positionMs: Long): Boolean {
+        if (intercept(PlaybackCommand.Seek(positionMs))) return true
         val player = exoPlayer ?: return false
         if (player.mediaItemCount == 0) return false
         val target = clampSeekPosition(player, positionMs) ?: return false
@@ -339,16 +423,19 @@ class MusicPlayerController(
     }
 
     fun skipToNext() {
+        if (intercept(PlaybackCommand.SkipNext)) return
         exoPlayer?.seekToNextMediaItem()
         updateState()
     }
 
     fun skipToPrevious() {
+        if (intercept(PlaybackCommand.SkipPrevious)) return
         exoPlayer?.seekToPreviousMediaItem()
         updateState()
     }
 
     fun jumpToQueueIndex(index: Int) {
+        if (intercept(PlaybackCommand.JumpToQueueIndex(index))) return
         val player = exoPlayer ?: return
         if (index in 0 until player.mediaItemCount) {
             player.seekTo(index, 0L)
@@ -443,6 +530,69 @@ class MusicPlayerController(
 
     fun getPlayer(): ExoPlayer? = exoPlayer
 
+    // ── Low-level transport helpers for synchronised (group) playback ──
+
+    /** Starts/resumes playback without going through the command gate. */
+    fun resumePlayback() {
+        val player = exoPlayer ?: return
+        player.play()
+        updateState()
+    }
+
+    /** Pauses playback without going through the command gate. */
+    fun pausePlayback() {
+        val player = exoPlayer ?: return
+        player.pause()
+        updateState()
+    }
+
+    /**
+     * Applies a synchronised transport state: seeks to [positionMs] and sets
+     * play/pause, resetting any temporary drift-correction speed. Bypasses the
+     * command gate so scheduled group actions never loop back to the group.
+     */
+    fun applyTransport(positionMs: Long, shouldPlay: Boolean) {
+        val player = exoPlayer ?: return
+        if (player.mediaItemCount == 0) return
+        val clamped = clampSeekPosition(player, positionMs)
+        val target = clamped ?: positionMs.coerceAtLeast(0L)
+        player.playbackParameters = PlaybackParameters(1.0f)
+        player.seekTo(target)
+        if (shouldPlay) player.play() else player.pause()
+        updateState()
+    }
+
+    /** Temporarily nudges playback speed for drift correction (pitch preserved). */
+    fun setPlaybackSpeed(speed: Float) {
+        val player = exoPlayer ?: return
+        val clamped = speed.coerceIn(0.9f, 1.1f)
+        if (player.playbackParameters.speed != clamped) {
+            player.playbackParameters = PlaybackParameters(clamped)
+        }
+    }
+
+    fun resetPlaybackSpeed() {
+        val player = exoPlayer ?: return
+        if (player.playbackParameters.speed != 1.0f) {
+            player.playbackParameters = PlaybackParameters(1.0f)
+        }
+    }
+
+    fun getCurrentQueueItem(): CurrentQueueItem? {
+        val player = exoPlayer ?: return null
+        val index = player.currentMediaItemIndex
+        val item = player.currentMediaItem ?: return null
+        val path = item.localConfiguration?.uri?.path ?: return null
+        return CurrentQueueItem(
+            index = index,
+            trackId = currentTrackIds.getOrNull(index) ?: -1L,
+            filePath = path,
+            title = item.mediaMetadata.title?.toString(),
+            artist = item.mediaMetadata.artist?.toString(),
+            albumArtPath = item.mediaMetadata.artworkUri?.path
+        )
+    }
+
     fun removeTrack(index: Int) {
         val player = exoPlayer ?: return
         if (index < 0 || index >= player.mediaItemCount) return
@@ -458,6 +608,7 @@ class MusicPlayerController(
     }
 
     fun clearQueue() {
+        if (intercept(PlaybackCommand.ClearQueue)) return
         val player = exoPlayer ?: return
         player.stop()
         player.clearMediaItems()

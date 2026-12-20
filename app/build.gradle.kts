@@ -159,6 +159,9 @@ implementation(libs.androidx.media)
     // Serialization
     implementation(libs.kotlinx.serialization.json)
 
+    // Google Play Services Nearby Connections (offline group playback)
+    implementation(libs.play.services.nearby)
+
     // jAudiotagger - audio metadata read/write
     implementation("net.jthink:jaudiotagger:3.0.1")
 

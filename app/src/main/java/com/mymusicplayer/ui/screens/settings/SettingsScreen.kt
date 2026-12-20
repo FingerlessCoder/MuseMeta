@@ -52,6 +52,7 @@ fun SettingsScreen(
     onBack: () -> Unit = {},
     onNavigateToScan: () -> Unit = {},
     onNavigateToDirectoryPicker: () -> Unit = {},
+    onNavigateToGroupPlayback: () -> Unit = {},
     viewModel: SettingsViewModel = koinViewModel()
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -121,6 +122,13 @@ fun SettingsScreen(
                             )
                         },
                         onClick = { showEqualizer = true }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SettingRow(
+                        icon = Icons.Default.Groups,
+                        title = "Group Playback",
+                        subtitle = "Play in sync with nearby devices — no internet needed",
+                        onClick = onNavigateToGroupPlayback
                     )
                 }
             }

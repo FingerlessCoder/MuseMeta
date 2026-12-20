@@ -92,6 +92,7 @@ fun PlayerScreen(
     onBack: () -> Unit = {},
     onNavigateToAlbum: (Long) -> Unit = {},
     onNavigateToArtist: (Long) -> Unit = {},
+    onNavigateToGroupPlayback: () -> Unit = {},
     viewModel: PlayerViewModel = koinViewModel()
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -304,6 +305,10 @@ fun PlayerScreen(
                 onRemoveLyrics = {
                     showEllipsisSheet = false
                     viewModel.removeLyrics()
+                },
+                onOpenGroupPlayback = {
+                    showEllipsisSheet = false
+                    onNavigateToGroupPlayback()
                 },
                 onDismiss = { showEllipsisSheet = false }
             )
@@ -1103,6 +1108,7 @@ private fun EllipsisSheetContent(
     onOpenEqualizer: () -> Unit,
     onUploadLyrics: () -> Unit,
     onRemoveLyrics: () -> Unit,
+    onOpenGroupPlayback: () -> Unit,
     onDismiss: () -> Unit
 ) {
     Column(
@@ -1238,6 +1244,11 @@ private fun EllipsisSheetContent(
             icon = Icons.Default.GraphicEq,
             title = "Equalizer",
             onClick = { onOpenEqualizer() }
+        )
+        SheetMenuItem(
+            icon = Icons.Default.Groups,
+            title = "Group Playback",
+            onClick = { onOpenGroupPlayback() }
         )
         HorizontalDivider(
             modifier = Modifier.padding(horizontal = 16.dp),

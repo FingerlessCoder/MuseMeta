@@ -11,6 +11,7 @@ import com.mymusicplayer.ui.screens.albums.AlbumDetailScreen
 import com.mymusicplayer.ui.screens.albums.AlbumDetailViewModel
 import com.mymusicplayer.ui.screens.artists.ArtistDetailScreen
 import com.mymusicplayer.ui.screens.artists.ArtistDetailViewModel
+import com.mymusicplayer.ui.screens.group.GroupPlaybackScreen
 import com.mymusicplayer.ui.screens.home.FavoritesScreen
 import com.mymusicplayer.ui.screens.home.HomeScreen
 import com.mymusicplayer.ui.screens.home.MultiSelectScreen
@@ -91,8 +92,15 @@ fun NavGraph(navController: NavHostController, modifier: Modifier = Modifier) {
                 },
                 onNavigateToArtist = { artistId ->
                     navController.navigate(Screen.ArtistDetail.createRoute(artistId))
+                },
+                onNavigateToGroupPlayback = {
+                    navController.navigate(Screen.GroupPlayback.route)
                 }
             )
+        }
+
+        composable(Screen.GroupPlayback.route) {
+            GroupPlaybackScreen(onBack = { navController.popBackStack() })
         }
 
         composable(Screen.Favorites.route) {
@@ -168,7 +176,8 @@ fun NavGraph(navController: NavHostController, modifier: Modifier = Modifier) {
             SettingsScreen(
                 onBack = { navController.popBackStack() },
                 onNavigateToScan = { navController.navigate(Screen.Scan.route) },
-                onNavigateToDirectoryPicker = { navController.navigate(Screen.DirectoryPicker.route) }
+                onNavigateToDirectoryPicker = { navController.navigate(Screen.DirectoryPicker.route) },
+                onNavigateToGroupPlayback = { navController.navigate(Screen.GroupPlayback.route) }
             )
         }
 

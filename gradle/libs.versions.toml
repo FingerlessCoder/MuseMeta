@@ -26,6 +26,9 @@ media3 = "1.5.1"
 # Image loading
 coil = "2.7.0"
 
+# Google Play Services Nearby Connections (ad-hoc group playback)
+nearby = "19.3.0"
+
 # Serialization
 kotlinx-serialization = "1.7.3"
 
@@ -81,8 +84,11 @@ media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", versi
 media3-session = { group = "androidx.media3", name = "media3-session", version.ref = "media3" }
 media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
 
-# Coil (image loading)
+# Image loading
 coil-compose = { group = "io.coil-kt", name = "coil-compose", version.ref = "coil" }
+
+# Google Play Services Nearby Connections (offline group playback)
+play-services-nearby = { group = "com.google.android.gms", name = "play-services-nearby", version.ref = "nearby" }
 
 # Serialization
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinx-serialization" }

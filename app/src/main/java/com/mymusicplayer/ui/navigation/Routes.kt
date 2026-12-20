@@ -25,4 +25,5 @@ sealed class Screen(val route: String) {
     data object MultiSelect : Screen("multi_select") {
         fun createRoute() = "multi_select"
     }
+    data object GroupPlayback : Screen("group_playback")
 }

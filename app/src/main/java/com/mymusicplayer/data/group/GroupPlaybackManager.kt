@@ -1,0 +1,1597 @@
+package com.mymusicplayer.data.group
+
+import android.content.Context
+import android.os.Build
+import android.util.Log
+import com.google.android.gms.nearby.connection.ConnectionsStatusCodes
+import com.google.android.gms.nearby.connection.Payload
+import com.google.android.gms.nearby.connection.PayloadTransferUpdate
+import com.mymusicplayer.data.audio.MusicPlayerController
+import com.mymusicplayer.data.audio.PlaybackCommand
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.util.UUID
+import kotlin.math.abs
+
+/**
+ * Coordinates an ad-hoc offline group playback session over Nearby Connections.
+ *
+ * Host: advertises P2P_STAR, shares the current audio file with every follower,
+ * schedules PLAY/PAUSE/SEEK/STOP at a shared host-clock instant, sends sync beats.
+ * Follower: discovers/joins the host, receives the file into app-private storage,
+ * plays its own local copy, aligns its clock via ping/pong, applies scheduled
+ * commands at the same instant and corrects drift with micro speed adjustments.
+ */
+class GroupPlaybackManager(
+    context: Context,
+    private val controller: MusicPlayerController
+) {
+    companion object {
+        private const val TAG = "GroupPlayback"
+
+        private const val LEAD_PLAY_MS = 1_500L
+        private const val LEAD_RESUME_MS = 800L
+        private const val LEAD_SEEK_MS = 450L
+        private const val LEAD_PAUSE_MS = 300L
+        private const val LEAD_STOP_MS = 250L
+
+        private const val CLOCK_BURST = 5
+        private const val CLOCK_BURST_SPACING_MS = 60L
+        private const val CLOCK_REFRESH_MS = 10_000L
+        private const val CLOCK_STALE_MS = 60_000L
+
+        private const val SYNC_BEAT_INTERVAL_MS = 1_000L
+        private const val TRANSFER_TIMEOUT_MS = 30_000L
+        private const val SEEK_END_GUARD_MS = 2_000L
+        private const val PAUSED_SEEK_TOLERANCE_MS = 120L
+
+        private const val PLAY_SERVICES_MESSAGE =
+            "Group playback uses Nearby Connections, which needs Google Play Services on this device."
+    }
+
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val transport = NearbyGroupTransport(appContext)
+    private val json = Json {
+        classDiscriminator = "type"
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    private val localName: String = (Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android device").take(40)
+
+    private val _state = MutableStateFlow(GroupPlaybackState(localDeviceName = localName))
+    val state: StateFlow<GroupPlaybackState> = _state.asStateFlow()
+
+    // ── Connection bookkeeping ──
+    private val peerNames = linkedMapOf<String, String>()
+    private val knownNames = mutableMapOf<String, String>()
+    private val pendingAuth = linkedMapOf<String, PendingConnection>()
+    private val discoveredNames = linkedMapOf<String, String>()
+    private var hostEndpointId: String? = null
+
+    // ── Clock sync (follower side) ──
+    private var clockOffsetMs = 0.0
+    private var clockBestRttMs = Long.MAX_VALUE
+    private var clockHasSample = false
+    private var lastClockAcceptMs = 0L
+    private var pingCounter = 0L
+    private val pendingPings = mutableMapOf<Long, Long>()
+
+    // ── Jobs ──
+    private var transportJob: Job? = null
+    private var transferTimeoutJob: Job? = null
+    private var syncBeatJob: Job? = null
+    private var clockJob: Job? = null
+
+    // ── Host transfer / sync state ──
+    private data class ShareQueue(
+        val paths: List<String>,
+        val startIndex: Int,
+        val trackIds: List<Long>?,
+        val titles: List<String?>?,
+        val artists: List<String?>?,
+        val albumArtPaths: List<String?>?
+    )
+
+    private data class ActiveTrack(
+        val info: GroupTrackInfo,
+        val file: File,
+        val localPath: String,
+        val awaiting: MutableSet<String>,
+        val ready: MutableSet<String> = mutableSetOf(),
+        var syncStarted: Boolean = false,
+        val prepareHostQueue: ShareQueue? = null
+    )
+
+    private var activeTrack: ActiveTrack? = null
+    private var pendingHostCommand: TransportCommandMessage? = null
+    private var activeLocalItemPath: String? = null
+    private val uploadProgress = mutableMapOf<String, Pair<Long, Long>>()
+
+    // ── Follower transfer state ──
+    private var announcedTrack: GroupTrackInfo? = null
+    private var followerLocalPath: String? = null
+    private var preparedTransferId: String? = null
+    private var incomingFilePayload: Payload? = null
+    private var incomingFilePayloadEndpoint: String? = null
+    private var incomingFileCompleted = false
+    private var transferProcessingStarted = false
+
+    // ── Public API ──────────────────────────────────────────────────────────
+
+    fun startHosting() {
+        if (_state.value.isInSession) return
+        if (!transport.isPlayServicesAvailable()) {
+            _state.update { it.copy(phase = GroupPhase.ERROR, lastError = PLAY_SERVICES_MESSAGE) }
+            return
+        }
+        _state.update {
+            it.copy(
+                role = GroupRole.HOST,
+                phase = GroupPhase.HOSTING,
+                localDeviceName = localName,
+                lastError = null,
+                statusMessage = "Waiting for nearby devices to join…"
+            )
+        }
+        val started = runCatching { transport.startAdvertising(localName) }.getOrElse { error ->
+            resetToIdle("Could not start hosting: ${error.message ?: "Nearby error"}")
+            return
+        }
+        started.addOnFailureListener { error ->
+            scope.launch {
+                if (_state.value.role == GroupRole.HOST && peerNames.isEmpty()) {
+                    transport.cleanup()
+                    resetToIdle("Could not start hosting: ${error.message ?: "Nearby error"}")
+                }
+            }
+        }
+    }
+
+    fun startJoining() {
+        if (_state.value.isInSession) return
+        if (!transport.isPlayServicesAvailable()) {
+            _state.update { it.copy(phase = GroupPhase.ERROR, lastError = PLAY_SERVICES_MESSAGE) }
+            return
+        }
+        _state.update {
+            it.copy(
+                role = GroupRole.FOLLOWER,
+                phase = GroupPhase.DISCOVERING,
+                localDeviceName = localName,
+                discoveredHosts = emptyList(),
+                pendingConnections = emptyList(),
+                lastError = null,
+                statusMessage = "Looking for nearby hosts…"
+            )
+        }
+        val started = runCatching { transport.startDiscovery() }.getOrElse { error ->
+            resetToIdle("Could not start scanning: ${error.message ?: "Nearby error"}")
+            return
+        }
+        started.addOnFailureListener { error ->
+            scope.launch {
+                if (_state.value.role == GroupRole.FOLLOWER && hostEndpointId == null) {
+                    transport.cleanup()
+                    resetToIdle("Could not start scanning: ${error.message ?: "Nearby error"}")
+                }
+            }
+        }
+    }
+
+    fun connectToHost(endpointId: String) {
+        if (_state.value.role != GroupRole.FOLLOWER || hostEndpointId != null) return
+        val name = discoveredNames[endpointId] ?: return
+        knownNames[endpointId] = name
+        _state.update {
+            it.copy(
+                phase = GroupPhase.CONNECTING,
+                statusMessage = "Connecting to $name…",
+                lastError = null
+            )
+        }
+        val request = runCatching { transport.requestConnection(localName, endpointId) }.getOrElse { error ->
+            _state.update {
+                it.copy(phase = GroupPhase.DISCOVERING, lastError = "Could not connect: ${error.message}")
+            }
+            return
+        }
+        request.addOnFailureListener { error ->
+            scope.launch {
+                if (_state.value.role == GroupRole.FOLLOWER && hostEndpointId == null) {
+                    _state.update {
+                        it.copy(
+                            phase = GroupPhase.DISCOVERING,
+                            lastError = "Could not connect: ${error.message ?: "Nearby error"}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun acceptConnection(endpointId: String) {
+        val pending = pendingAuth.remove(endpointId) ?: return
+        publishPending()
+        val accepted = runCatching { transport.acceptConnection(endpointId) }.getOrElse { error ->
+            _state.update { it.copy(lastError = "Could not accept connection: ${error.message}") }
+            return
+        }
+        accepted.addOnFailureListener { error ->
+            scope.launch {
+                pendingAuth.remove(endpointId)
+                publishPending()
+                _state.update { it.copy(statusMessage = "Connection with ${pending.name} failed: ${error.message}") }
+            }
+        }
+    }
+
+    fun rejectConnection(endpointId: String) {
+        val pending = pendingAuth.remove(endpointId) ?: return
+        knownNames.remove(endpointId)
+        runCatching { transport.rejectConnection(endpointId) }
+        publishPending()
+        if (_state.value.role == GroupRole.FOLLOWER) {
+            _state.update {
+                it.copy(
+                    phase = if (hostEndpointId == null) GroupPhase.DISCOVERING else it.phase,
+                    statusMessage = "Declined connection with ${pending.name}."
+                )
+            }
+        }
+    }
+
+    fun endSession() {
+        val current = _state.value
+        if (!current.isInSession && current.phase != GroupPhase.ERROR) return
+        val wasFollower = current.role == GroupRole.FOLLOWER
+        transport.cleanup()
+        if (wasFollower) {
+            controller.runBypassingGate {
+                controller.resetPlaybackSpeed()
+                controller.clearQueue()
+            }
+        } else if (current.role == GroupRole.HOST) {
+            controller.runBypassingGate { controller.resetPlaybackSpeed() }
+        }
+        resetToIdle()
+    }
+
+    /** Re-syncs existing followers, or starts sharing the currently loaded track. */
+    fun shareCurrentTrack() {
+        if (_state.value.role != GroupRole.HOST) return
+        val share = activeTrack
+        if (share != null) {
+            if (!share.syncStarted) {
+                _state.update { it.copy(statusMessage = "Still sending the track to connected devices…") }
+                return
+            }
+            if (peerNames.isEmpty()) {
+                _state.update { it.copy(statusMessage = "No devices connected yet.") }
+                return
+            }
+            // Devices that connected mid-session get the file and then join on the next beat.
+            peerNames.keys.filter { it !in share.ready && it !in share.awaiting }.forEach { endpointId ->
+                share.awaiting.add(endpointId)
+                announceAndSendFile(endpointId, share)
+            }
+            if (share.ready.isNotEmpty()) {
+                val playing = controller.playbackState.value.isPlaying
+                val position = controller.getCurrentPosition()
+                val target = if (playing) position + LEAD_SEEK_MS else position
+                hostSchedule(
+                    action = TransportAction.SEEK,
+                    positionMs = clampToItemEnd(target),
+                    playingAfter = playing,
+                    leadMs = LEAD_SEEK_MS,
+                    label = "Re-syncing playback"
+                )
+            } else {
+                _state.update { it.copy(statusMessage = "Waiting for devices to receive the track…") }
+            }
+            return
+        }
+        if (peerNames.isEmpty()) {
+            _state.update {
+                it.copy(statusMessage = "Connect a device first, then play a song or tap Share current track.")
+            }
+            return
+        }
+        val item = controller.getCurrentQueueItem()
+        if (item == null) {
+            _state.update { it.copy(statusMessage = "Play a song first, then share it with the group.") }
+            return
+        }
+        hostBeginShare(
+            localPath = item.filePath,
+            title = item.title,
+            artist = item.artist,
+            durationMs = controller.getDuration(),
+            queue = null
+        )
+    }
+
+    fun reportPermissionDenied() {
+        _state.update {
+            it.copy(
+                phase = if (it.isInSession) it.phase else GroupPhase.IDLE,
+                lastError = "Nearby devices permission is required to host or join a group session."
+            )
+        }
+    }
+
+    fun reportUnavailable(reason: String) {
+        _state.update { it.copy(lastError = reason) }
+    }
+
+    fun clearError() {
+        _state.update {
+            it.copy(
+                lastError = null,
+                phase = if (it.isInSession) it.phase else GroupPhase.IDLE
+            )
+        }
+    }
+
+    // ── Command gate ────────────────────────────────────────────────────────
+
+    private fun handleCommand(command: PlaybackCommand): Boolean {
+        return when (_state.value.role) {
+            GroupRole.HOST -> handleHostCommand(command)
+            GroupRole.FOLLOWER -> handleFollowerCommand(command)
+            GroupRole.NONE -> false
+        }
+    }
+
+    private fun handleHostCommand(command: PlaybackCommand): Boolean {
+        if (peerNames.isEmpty()) return false
+        when (command) {
+            is PlaybackCommand.PlayQueue -> {
+                if (command.trackPaths.isEmpty()) return false
+                val startIndex = command.startIndex.coerceIn(0, command.trackPaths.lastIndex)
+                val path = command.trackPaths[startIndex]
+                hostBeginShare(
+                    localPath = path,
+                    title = command.titles?.getOrNull(startIndex),
+                    artist = command.artists?.getOrNull(startIndex),
+                    durationMs = 0L,
+                    queue = ShareQueue(
+                        paths = command.trackPaths,
+                        startIndex = startIndex,
+                        trackIds = command.trackIds,
+                        titles = command.titles,
+                        artists = command.artists,
+                        albumArtPaths = command.albumArtPaths
+                    )
+                )
+            }
+            PlaybackCommand.TogglePlayPause -> {
+                if (controller.playbackState.value.isPlaying) hostPause() else hostResume()
+            }
+            is PlaybackCommand.Seek -> hostSeek(command.positionMs)
+            PlaybackCommand.SkipNext -> hostSkip(next = true)
+            PlaybackCommand.SkipPrevious -> hostSkip(next = false)
+            is PlaybackCommand.JumpToQueueIndex -> hostJump(command.index)
+            PlaybackCommand.ClearQueue -> hostStop()
+        }
+        return true
+    }
+
+    private fun handleFollowerCommand(command: PlaybackCommand): Boolean {
+        val host = hostEndpointId ?: return false
+        when (command) {
+            PlaybackCommand.TogglePlayPause ->
+                send(host, ControlRequestMessage(ControlAction.TOGGLE))
+            is PlaybackCommand.Seek ->
+                send(host, ControlRequestMessage(ControlAction.SEEK, command.positionMs.coerceAtLeast(0L)))
+            PlaybackCommand.SkipNext ->
+                send(host, ControlRequestMessage(ControlAction.SKIP_NEXT))
+            PlaybackCommand.SkipPrevious ->
+                send(host, ControlRequestMessage(ControlAction.SKIP_PREVIOUS))
+            PlaybackCommand.ClearQueue ->
+                send(host, ControlRequestMessage(ControlAction.STOP))
+            is PlaybackCommand.PlayQueue -> _state.update {
+                it.copy(statusMessage = "Leave the group session to play your own music.")
+            }
+            is PlaybackCommand.JumpToQueueIndex -> _state.update {
+                it.copy(statusMessage = "The host controls the queue during a group session.")
+            }
+        }
+        return true
+    }
+
+    // ── Host sharing + transport scheduling ─────────────────────────────────
+
+    private fun onControllerItemTransition(reason: Int) {
+        if (_state.value.role != GroupRole.HOST) return
+        if (peerNames.isEmpty()) return
+        val item = controller.getCurrentQueueItem() ?: return
+        if (item.filePath == activeLocalItemPath) return
+        // Auto-advance or host skip/jump: share the newly selected item.
+        hostBeginShare(
+            localPath = item.filePath,
+            title = item.title,
+            artist = item.artist,
+            durationMs = 0L,
+            queue = null
+        )
+    }
+
+    private fun hostBeginShare(
+        localPath: String,
+        title: String?,
+        artist: String?,
+        durationMs: Long,
+        queue: ShareQueue?
+    ) {
+        val file = File(localPath)
+        if (!file.exists() || file.length() <= 0L) {
+            _state.update {
+                it.copy(lastError = "Cannot share track: the audio file is not available.")
+            }
+            return
+        }
+        transportJob?.cancel()
+        transportJob = null
+        transferTimeoutJob?.cancel()
+        transferTimeoutJob = null
+        pendingHostCommand = null
+        stopSyncBeats()
+
+        val previous = activeTrack
+        if (previous != null && previous.syncStarted) {
+            val stopAt = System.currentTimeMillis() + LEAD_STOP_MS
+            val stop = TransportCommandMessage(
+                action = TransportAction.STOP,
+                positionMs = 0L,
+                executeAtEpochMs = stopAt,
+                isPlayingAfter = false,
+                trackToken = previous.info.transferId
+            )
+            previous.ready.forEach { send(it, stop) }
+        }
+        uploadProgress.clear()
+        controller.runBypassingGate { controller.pausePlayback() }
+
+        val transferId = UUID.randomUUID().toString()
+        val info = GroupTrackInfo(
+            transferId = transferId,
+            title = title?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension,
+            artist = artist?.takeIf { it.isNotBlank() } ?: "Unknown artist",
+            durationMs = durationMs.coerceAtLeast(0L),
+            fileName = file.name,
+            fileSize = file.length()
+        )
+        val endpoints = peerNames.keys.toSet()
+        val share = ActiveTrack(
+            info = info,
+            file = file,
+            localPath = localPath,
+            awaiting = endpoints.toMutableSet(),
+            prepareHostQueue = queue
+        )
+        activeTrack = share
+        activeLocalItemPath = localPath
+
+        _state.update {
+            it.copy(
+                currentTrack = info,
+                phase = if (endpoints.isEmpty()) GroupPhase.CONNECTED else GroupPhase.TRANSFERRING,
+                transferProgress = if (endpoints.isEmpty()) null else 0f,
+                readyPeerCount = 0,
+                isPlaying = false,
+                scheduledAtLocalMs = null,
+                scheduledActionLabel = null,
+                driftMs = 0L,
+                lastError = null,
+                statusMessage = if (endpoints.isEmpty()) "No devices connected."
+                else "Sending track to ${endpoints.size} device(s)…"
+            )
+        }
+        if (endpoints.isEmpty()) {
+            startInitialPlayback(share)
+            return
+        }
+        endpoints.forEach { endpointId -> announceAndSendFile(endpointId, share) }
+        transferTimeoutJob = scope.launch {
+            delay(TRANSFER_TIMEOUT_MS)
+            val current = activeTrack
+            if (current === share && !current.syncStarted && current.awaiting.isNotEmpty()) {
+                val timedOut = current.awaiting.size
+                current.awaiting.clear()
+                uploadProgress.clear()
+                if (current.ready.isNotEmpty()) {
+                    _state.update {
+                        it.copy(statusMessage = "$timedOut device(s) did not confirm the track in time.")
+                    }
+                    startInitialPlayback(current)
+                } else {
+                    activeTrack = null
+                    _state.update {
+                        it.copy(
+                            phase = GroupPhase.CONNECTED,
+                            currentTrack = null,
+                            transferProgress = null,
+                            isPlaying = false,
+                            readyPeerCount = 0,
+                            statusMessage = "Track transfer timed out. Try sharing again."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun announceAndSendFile(endpointId: String, share: ActiveTrack) {
+        send(
+            endpointId,
+            TrackAnnounceMessage(
+                transferId = share.info.transferId,
+                title = share.info.title,
+                artist = share.info.artist,
+                durationMs = share.info.durationMs,
+                fileName = share.info.fileName,
+                fileSize = share.info.fileSize
+            )
+        )
+        val task = transport.sendFile(endpointId, share.file)
+        if (task == null) {
+            onPeerTransferFailed(endpointId, share, "Could not send file")
+        } else {
+            task.addOnFailureListener { error ->
+                scope.launch { onPeerTransferFailed(endpointId, share, error.message ?: "Could not send file") }
+            }
+        }
+    }
+
+    private fun onPeerTransferFailed(endpointId: String, share: ActiveTrack, reason: String) {
+        if (activeTrack !== share) return
+        share.awaiting.remove(endpointId)
+        share.ready.remove(endpointId)
+        uploadProgress.remove(endpointId)
+        publishHostUploadProgress()
+        _state.update {
+            it.copy(
+                statusMessage = "${peerNames[endpointId] ?: "A device"} could not receive the track: $reason",
+                readyPeerCount = share.ready.size
+            )
+        }
+        if (!share.syncStarted && share.awaiting.isEmpty()) {
+            if (share.ready.isNotEmpty()) {
+                startInitialPlayback(share)
+            } else {
+                activeTrack = null
+                _state.update {
+                    it.copy(
+                        phase = GroupPhase.CONNECTED,
+                        currentTrack = null,
+                        transferProgress = null,
+                        isPlaying = false,
+                        readyPeerCount = 0
+                    )
+                }
+            }
+        }
+    }
+
+    private fun onTrackReady(endpointId: String, message: TrackReadyMessage) {
+        val share = activeTrack ?: return
+        if (message.transferId != share.info.transferId) return
+        if (!message.ok) {
+            onPeerTransferFailed(endpointId, share, message.reason ?: "Device could not save the track")
+            return
+        }
+        if (endpointId !in share.awaiting && endpointId !in peerNames) return
+        val wasReadyEmpty = share.ready.isEmpty()
+        share.awaiting.remove(endpointId)
+        share.ready.add(endpointId)
+        uploadProgress.remove(endpointId)
+        _state.update { it.copy(readyPeerCount = share.ready.size) }
+        if (!share.syncStarted) {
+            if (share.awaiting.isEmpty()) startInitialPlayback(share)
+        } else {
+            if (wasReadyEmpty) startSyncBeats()
+            syncSinglePeerToCurrentState(endpointId, share)
+        }
+    }
+
+    private fun startInitialPlayback(share: ActiveTrack) {
+        if (activeTrack !== share || share.syncStarted) return
+        share.syncStarted = true
+        transferTimeoutJob?.cancel()
+        transferTimeoutJob = null
+
+        val executeAtHost = System.currentTimeMillis() + LEAD_PLAY_MS
+        share.prepareHostQueue?.let { queue ->
+            controller.runBypassingGate {
+                controller.playFromQueue(
+                    trackPaths = queue.paths,
+                    startIndex = queue.startIndex,
+                    trackIds = queue.trackIds,
+                    titles = queue.titles,
+                    artists = queue.artists,
+                    albumArtPaths = queue.albumArtPaths,
+                    autoPlay = false,
+                    startPositionMs = 0L
+                )
+            }
+        }
+        val command = TransportCommandMessage(
+            action = TransportAction.PLAY,
+            positionMs = 0L,
+            executeAtEpochMs = executeAtHost,
+            isPlayingAfter = true,
+            trackToken = share.info.transferId
+        )
+        pendingHostCommand = command
+        share.ready.forEach { send(it, command) }
+        _state.update {
+            it.copy(
+                phase = GroupPhase.COUNTDOWN,
+                currentTrack = share.info,
+                transferProgress = null,
+                readyPeerCount = share.ready.size,
+                scheduledAtLocalMs = executeAtHost,
+                scheduledActionLabel = "Starting on all devices",
+                isPlaying = false
+            )
+        }
+        scheduleLocalExecution(executeAtHost) {
+            if (pendingHostCommand === command) pendingHostCommand = null
+            if (activeTrack !== share) return@scheduleLocalExecution
+            controller.runBypassingGate { controller.applyTransport(0L, true) }
+            _state.update {
+                it.copy(
+                    phase = GroupPhase.ACTIVE,
+                    currentTrack = share.info,
+                    isPlaying = true,
+                    readyPeerCount = share.ready.size,
+                    scheduledAtLocalMs = null,
+                    scheduledActionLabel = null,
+                    transferProgress = null,
+                    driftMs = 0L
+                )
+            }
+            startSyncBeats()
+        }
+    }
+
+    private fun syncSinglePeerToCurrentState(endpointId: String, share: ActiveTrack) {
+        val pending = pendingHostCommand
+        if (pending != null) {
+            // A scheduled command is still counting down: give the new device the same instant.
+            send(endpointId, pending)
+            return
+        }
+        val playing = controller.playbackState.value.isPlaying
+        val lead = if (playing) LEAD_PLAY_MS else LEAD_PAUSE_MS
+        val now = System.currentTimeMillis()
+        val currentPos = controller.getCurrentPosition()
+        val targetPos = if (playing) currentPos + lead else currentPos
+        val command = TransportCommandMessage(
+            action = if (playing) TransportAction.PLAY else TransportAction.PAUSE,
+            positionMs = targetPos.coerceAtLeast(0L),
+            executeAtEpochMs = now + lead,
+            isPlayingAfter = playing,
+            trackToken = share.info.transferId
+        )
+        send(endpointId, command)
+        _state.update {
+            it.copy(statusMessage = "Synced ${peerNames[endpointId] ?: "new device"} to the current track.")
+        }
+    }
+
+    private fun hostPause() {
+        val share = activeTrack
+        if (share == null || !share.syncStarted) {
+            controller.runBypassingGate { controller.pausePlayback() }
+            _state.update { it.copy(isPlaying = false) }
+            return
+        }
+        if (!controller.playbackState.value.isPlaying) return
+        val position = clampToItemEnd(controller.getCurrentPosition() + LEAD_PAUSE_MS)
+        hostSchedule(TransportAction.PAUSE, position, playingAfter = false, leadMs = LEAD_PAUSE_MS, label = "Pausing")
+    }
+
+    private fun hostResume() {
+        val share = activeTrack ?: return
+        if (!share.syncStarted) return
+        if (controller.playbackState.value.isPlaying) return
+        hostSchedule(
+            action = TransportAction.PLAY,
+            positionMs = controller.getCurrentPosition(),
+            playingAfter = true,
+            leadMs = LEAD_RESUME_MS,
+            label = "Resuming"
+        )
+    }
+
+    private fun hostSeek(positionMs: Long) {
+        val share = activeTrack
+        if (share == null || !share.syncStarted) {
+            controller.runBypassingGate { controller.seekTo(positionMs) }
+            return
+        }
+        val playing = controller.playbackState.value.isPlaying
+        val lead = LEAD_SEEK_MS
+        val target = clampToItemEnd(positionMs.coerceAtLeast(0L) + if (playing) lead else 0L)
+        hostSchedule(TransportAction.SEEK, target, playingAfter = playing, leadMs = lead, label = "Seeking")
+    }
+
+    private fun hostStop() {
+        val share = activeTrack
+        transportJob?.cancel()
+        transportJob = null
+        transferTimeoutJob?.cancel()
+        transferTimeoutJob = null
+        pendingHostCommand = null
+        stopSyncBeats()
+        if (share == null) {
+            controller.runBypassingGate { controller.clearQueue() }
+            _state.update {
+                it.copy(
+                    phase = GroupPhase.CONNECTED,
+                    currentTrack = null,
+                    isPlaying = false,
+                    scheduledAtLocalMs = null,
+                    scheduledActionLabel = null,
+                    transferProgress = null,
+                    driftMs = 0L
+                )
+            }
+            return
+        }
+        hostSchedule(TransportAction.STOP, 0L, playingAfter = false, leadMs = LEAD_STOP_MS, label = "Stopping")
+    }
+
+    private fun hostSkip(next: Boolean) {
+        val share = activeTrack
+        if (share == null || !share.syncStarted) {
+            controller.runBypassingGate {
+                if (next) controller.skipToNext() else controller.skipToPrevious()
+            }
+            return
+        }
+        // The resulting media-item transition is picked up by onControllerItemTransition
+        // and shared as a fresh synchronised track.
+        controller.runBypassingGate {
+            if (next) controller.skipToNext() else controller.skipToPrevious()
+        }
+    }
+
+    private fun hostJump(index: Int) {
+        controller.runBypassingGate { controller.jumpToQueueIndex(index) }
+    }
+
+    private fun hostSchedule(
+        action: TransportAction,
+        positionMs: Long,
+        playingAfter: Boolean,
+        leadMs: Long,
+        label: String
+    ) {
+        val share = activeTrack
+        val executeAtHost = System.currentTimeMillis() + leadMs
+        val command = TransportCommandMessage(
+            action = action,
+            positionMs = positionMs.coerceAtLeast(0L),
+            executeAtEpochMs = executeAtHost,
+            isPlayingAfter = playingAfter,
+            trackToken = share?.info?.transferId
+        )
+        pendingHostCommand = command
+        share?.ready?.forEach { send(it, command) }
+        _state.update {
+            it.copy(
+                phase = GroupPhase.COUNTDOWN,
+                scheduledAtLocalMs = executeAtHost,
+                scheduledActionLabel = label
+            )
+        }
+        scheduleLocalExecution(executeAtHost) {
+            if (pendingHostCommand === command) pendingHostCommand = null
+            controller.runBypassingGate {
+                when (action) {
+                    TransportAction.PLAY -> controller.applyTransport(positionMs, true)
+                    TransportAction.PAUSE -> controller.applyTransport(positionMs, false)
+                    TransportAction.SEEK -> controller.applyTransport(positionMs, playingAfter)
+                    TransportAction.STOP -> controller.clearQueue()
+                }
+                controller.resetPlaybackSpeed()
+            }
+            if (action == TransportAction.STOP) {
+                activeTrack = null
+                stopSyncBeats()
+            }
+            _state.update {
+                it.copy(
+                    scheduledAtLocalMs = null,
+                    scheduledActionLabel = null,
+                    isPlaying = action != TransportAction.STOP && playingAfter,
+                    phase = if (action == TransportAction.STOP || !playingAfter) GroupPhase.CONNECTED else GroupPhase.ACTIVE,
+                    driftMs = 0L,
+                    currentTrack = if (action == TransportAction.STOP) null else it.currentTrack
+                )
+            }
+        }
+    }
+
+    private fun clampToItemEnd(positionMs: Long): Long {
+        val duration = controller.getDuration()
+        if (duration <= 0L) return positionMs.coerceAtLeast(0L)
+        val maxPosition = if (duration > SEEK_END_GUARD_MS) duration - SEEK_END_GUARD_MS
+        else (duration - 100L).coerceAtLeast(0L)
+        return positionMs.coerceIn(0L, maxPosition)
+    }
+
+    private fun scheduleLocalExecution(executeAtLocalMs: Long, block: () -> Unit) {
+        transportJob?.cancel()
+        transportJob = scope.launch {
+            val wait = executeAtLocalMs - System.currentTimeMillis()
+            if (wait > 0L) delay(wait)
+            block()
+        }
+    }
+
+    // ── Follower: scheduled transport + sync beats ──────────────────────────
+
+    private fun onFollowerTransport(message: TransportCommandMessage) {
+        val info = announcedTrack
+        if (message.trackToken != null && message.trackToken != info?.transferId) return
+        if (message.action != TransportAction.STOP && info == null) return
+        val localExecuteAt = GroupSyncMath.hostToLocal(message.executeAtEpochMs, clockOffsetMs)
+        val label = when (message.action) {
+            TransportAction.PLAY -> if (message.positionMs == 0L) "Starting playback" else "Resuming"
+            TransportAction.PAUSE -> "Pausing"
+            TransportAction.SEEK -> "Seeking"
+            TransportAction.STOP -> "Stopping"
+        }
+        if (message.action == TransportAction.PLAY || message.action == TransportAction.SEEK) {
+            ensureFollowerPrepared()
+        }
+        transportJob?.cancel()
+        _state.update {
+            it.copy(
+                phase = GroupPhase.COUNTDOWN,
+                scheduledAtLocalMs = localExecuteAt,
+                scheduledActionLabel = label
+            )
+        }
+        transportJob = scope.launch {
+            val wait = localExecuteAt - System.currentTimeMillis()
+            if (wait > 0L) delay(wait)
+            applyFollowerTransport(message)
+        }
+    }
+
+    private fun ensureFollowerPrepared() {
+        val info = announcedTrack ?: return
+        val path = followerLocalPath ?: return
+        if (preparedTransferId == info.transferId && File(path).exists()) return
+        val syntheticId = GroupProtocol.SYNTHETIC_TRACK_ID_BASE +
+            (info.transferId.hashCode().toLong() and 0x3FFF_FFFFL)
+        controller.runBypassingGate {
+            controller.playFromQueue(
+                trackPaths = listOf(path),
+                startIndex = 0,
+                trackIds = listOf(syntheticId),
+                titles = listOf(info.title),
+                artists = listOf(info.artist),
+                albumArtPaths = listOf(null),
+                autoPlay = false,
+                startPositionMs = 0L
+            )
+        }
+        preparedTransferId = info.transferId
+        activeLocalItemPath = path
+    }
+
+    private fun applyFollowerTransport(message: TransportCommandMessage) {
+        if (message.trackToken != null && message.trackToken != announcedTrack?.transferId) {
+            // A newer track superseded this command while it was waiting for its instant.
+            return
+        }
+        if (message.action != TransportAction.STOP && preparedTransferId != announcedTrack?.transferId) {
+            ensureFollowerPrepared()
+        }
+        when (message.action) {
+            TransportAction.PLAY -> controller.runBypassingGate {
+                controller.applyTransport(message.positionMs, true)
+            }
+            TransportAction.PAUSE -> controller.runBypassingGate {
+                controller.applyTransport(message.positionMs, false)
+            }
+            TransportAction.SEEK -> controller.runBypassingGate {
+                controller.applyTransport(message.positionMs, message.isPlayingAfter)
+            }
+            TransportAction.STOP -> controller.runBypassingGate { controller.clearQueue() }
+        }
+        controller.runBypassingGate { controller.resetPlaybackSpeed() }
+        val stopped = message.action == TransportAction.STOP
+        val playingAfter = !stopped && message.isPlayingAfter
+        if (stopped) {
+            preparedTransferId = null
+            followerLocalPath = null
+            announcedTrack = null
+        }
+        _state.update {
+            it.copy(
+                scheduledAtLocalMs = null,
+                scheduledActionLabel = null,
+                isPlaying = playingAfter,
+                phase = if (stopped || !playingAfter) GroupPhase.CONNECTED else GroupPhase.ACTIVE,
+                driftMs = 0L,
+                transferProgress = null,
+                currentTrack = if (stopped) null else it.currentTrack
+            )
+        }
+    }
+
+    private fun onTrackAnnounce(message: TrackAnnounceMessage) {
+        val info = GroupTrackInfo(
+            transferId = message.transferId,
+            title = message.title,
+            artist = message.artist,
+            durationMs = message.durationMs,
+            fileName = message.fileName,
+            fileSize = message.fileSize
+        )
+        val previous = announcedTrack
+        if (previous != null && previous.transferId != info.transferId) {
+            // Host moved to another track: silence the old local copy until the new one is scheduled.
+            controller.runBypassingGate {
+                controller.pausePlayback()
+                controller.resetPlaybackSpeed()
+            }
+            transportJob?.cancel()
+            transportJob = null
+            preparedTransferId = null
+            followerLocalPath = null
+            incomingFilePayload = null
+            incomingFilePayloadEndpoint = null
+            incomingFileCompleted = false
+            transferProcessingStarted = false
+        }
+        announcedTrack = info
+        _state.update {
+            it.copy(
+                currentTrack = info,
+                phase = GroupPhase.TRANSFERRING,
+                transferProgress = 0f,
+                scheduledAtLocalMs = null,
+                scheduledActionLabel = null,
+                isPlaying = false,
+                driftMs = 0L
+            )
+        }
+        maybeStartIncomingCopy()
+    }
+
+    private fun maybeStartIncomingCopy() {
+        if (_state.value.role != GroupRole.FOLLOWER) return
+        val info = announcedTrack ?: return
+        val payload = incomingFilePayload ?: return
+        if (!incomingFileCompleted || transferProcessingStarted) return
+        if (incomingFilePayloadEndpoint != hostEndpointId) return
+        transferProcessingStarted = true
+        copyIncomingFile(payload, info)
+    }
+
+    private fun copyIncomingFile(payload: Payload, info: GroupTrackInfo) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val filePayload = payload.asFile() ?: error("Not a file payload")
+                    val uri = filePayload.asUri() ?: error("Received file has no URI")
+                    val directory = File(appContext.filesDir, "group_playback").apply { mkdirs() }
+                    val extension = info.fileName.substringAfterLast('.', "")
+                        .filter { it.isLetterOrDigit() }
+                        .take(5)
+                        .ifBlank { "audio" }
+                    val outFile = File(directory, "${sanitizeTransferId(info.transferId)}.$extension")
+                    appContext.contentResolver.openInputStream(uri).use { input ->
+                        if (input == null) error("Cannot open received file")
+                        outFile.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    runCatching { appContext.contentResolver.delete(uri, null, null) }
+                    if (outFile.length() <= 0L) error("Received file is empty")
+                    outFile
+                }
+            }
+            val host = hostEndpointId
+            if (result.isSuccess) {
+                if (host == null || announcedTrack?.transferId != info.transferId) return@launch
+                followerLocalPath = result.getOrThrow().absolutePath
+                send(host, TrackReadyMessage(info.transferId, ok = true))
+                _state.update {
+                    it.copy(
+                        phase = GroupPhase.CONNECTED,
+                        transferProgress = null,
+                        statusMessage = "Track received, waiting for the host to start…",
+                        isPlaying = false
+                    )
+                }
+            } else {
+                val failure = result.exceptionOrNull()?.message ?: "File transfer failed"
+                if (host != null && announcedTrack?.transferId == info.transferId) {
+                    send(host, TrackReadyMessage(info.transferId, ok = false, reason = failure))
+                }
+                _state.update {
+                    it.copy(
+                        phase = GroupPhase.CONNECTED,
+                        transferProgress = null,
+                        lastError = "Could not receive track: $failure"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun onSyncBeat(message: SyncBeatMessage) {
+        if (_state.value.role != GroupRole.FOLLOWER) return
+        val info = announcedTrack ?: return
+        if (info.transferId != preparedTransferId) return
+        if (message.trackToken != null && message.trackToken != info.transferId) return
+        val scheduled = _state.value.scheduledAtLocalMs
+        val now = System.currentTimeMillis()
+        if (scheduled != null && scheduled > now + 40L) return
+
+        val expected = GroupSyncMath.expectedPositionMs(
+            anchorPositionMs = message.anchorPositionMs,
+            anchorHostEpochMs = message.anchorEpochMs,
+            isPlaying = message.isPlaying,
+            nowLocalMs = now,
+            offsetMs = clockOffsetMs
+        )
+        val localPosition = controller.getCurrentPosition()
+        val localPlaying = controller.playbackState.value.isPlaying
+
+        if (message.isPlaying) {
+            if (!localPlaying) {
+                controller.runBypassingGate { controller.applyTransport(expected, true) }
+                _state.update { it.copy(isPlaying = true, phase = GroupPhase.ACTIVE, driftMs = 0L) }
+                return
+            }
+            val error = localPosition - expected
+            val decision = GroupSyncMath.decideDrift(error, playing = true)
+            when (decision.kind) {
+                DriftActionKind.HARD_SEEK -> {
+                    controller.runBypassingGate { controller.applyTransport(expected, true) }
+                    _state.update { it.copy(driftMs = 0L, isPlaying = true, phase = GroupPhase.ACTIVE) }
+                }
+                DriftActionKind.MICRO_SPEED -> {
+                    controller.runBypassingGate { controller.setPlaybackSpeed(decision.speed) }
+                    _state.update { it.copy(driftMs = error, isPlaying = true, phase = GroupPhase.ACTIVE) }
+                }
+                DriftActionKind.NONE -> {
+                    controller.runBypassingGate { controller.resetPlaybackSpeed() }
+                    _state.update { it.copy(driftMs = 0L, isPlaying = true, phase = GroupPhase.ACTIVE) }
+                }
+            }
+        } else {
+            val error = localPosition - expected
+            if (localPlaying || abs(error) > PAUSED_SEEK_TOLERANCE_MS) {
+                controller.runBypassingGate {
+                    controller.applyTransport(expected, false)
+                    controller.resetPlaybackSpeed()
+                }
+            } else {
+                controller.runBypassingGate { controller.resetPlaybackSpeed() }
+            }
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    phase = GroupPhase.CONNECTED,
+                    driftMs = if (localPlaying) 0L else error
+                )
+            }
+        }
+    }
+
+    private fun startSyncBeats() {
+        syncBeatJob?.cancel()
+        syncBeatJob = scope.launch {
+            while (isActive) {
+                sendSyncBeat()
+                delay(SYNC_BEAT_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopSyncBeats() {
+        syncBeatJob?.cancel()
+        syncBeatJob = null
+    }
+
+    private fun sendSyncBeat() {
+        if (_state.value.role != GroupRole.HOST) return
+        val share = activeTrack ?: return
+        if (!share.syncStarted) return
+        val targets = share.ready.toSet()
+        if (targets.isEmpty()) return
+        val message = SyncBeatMessage(
+            anchorPositionMs = controller.getCurrentPosition(),
+            anchorEpochMs = System.currentTimeMillis(),
+            isPlaying = controller.playbackState.value.isPlaying,
+            trackToken = share.info.transferId
+        )
+        targets.forEach { send(it, message) }
+    }
+
+    // ── Clock sync (follower) ───────────────────────────────────────────────
+
+    private fun startClockSync() {
+        clockJob?.cancel()
+        clockBestRttMs = Long.MAX_VALUE
+        clockHasSample = false
+        lastClockAcceptMs = 0L
+        clockOffsetMs = 0.0
+        pendingPings.clear()
+        _state.update { it.copy(clockSynced = false, clockOffsetMs = 0.0) }
+        clockJob = scope.launch {
+            repeat(CLOCK_BURST) {
+                sendClockPing()
+                delay(CLOCK_BURST_SPACING_MS)
+            }
+            while (isActive) {
+                delay(CLOCK_REFRESH_MS)
+                sendClockPing()
+            }
+        }
+    }
+
+    private fun sendClockPing() {
+        val host = hostEndpointId ?: return
+        val id = ++pingCounter
+        val now = System.currentTimeMillis()
+        pendingPings[id] = now
+        if (pendingPings.size > 32) {
+            val oldest = pendingPings.keys.firstOrNull()
+            if (oldest != null) pendingPings.remove(oldest)
+        }
+        send(host, ClockPingMessage(id, now))
+    }
+
+    private fun onClockPong(message: ClockPongMessage) {
+        val t0 = pendingPings.remove(message.pingId) ?: message.t0EpochMs
+        val t3 = System.currentTimeMillis()
+        val sample = GroupSyncMath.clockSample(t0, message.t1EpochMs, message.t2EpochMs, t3) ?: return
+        val stale = clockHasSample && (t3 - lastClockAcceptMs) > CLOCK_STALE_MS
+        if (!clockHasSample || stale || sample.rttMs <= clockBestRttMs) {
+            if (stale) clockBestRttMs = Long.MAX_VALUE
+            clockOffsetMs = sample.offsetMs
+            clockBestRttMs = sample.rttMs
+            clockHasSample = true
+            lastClockAcceptMs = t3
+            _state.update { it.copy(clockOffsetMs = clockOffsetMs, clockSynced = true) }
+        }
+    }
+
+    // ── Transport callbacks ─────────────────────────────────────────────────
+
+    private val transportListener = object : NearbyGroupTransport.Listener {
+        override fun onEndpointFound(endpointId: String, endpointName: String) {
+            scope.launch {
+                if (_state.value.role != GroupRole.FOLLOWER || hostEndpointId != null) return@launch
+                discoveredNames[endpointId] = endpointName
+                _state.update {
+                    it.copy(discoveredHosts = discoveredNames.map { (id, name) -> DiscoveredHost(id, name) })
+                }
+            }
+        }
+
+        override fun onEndpointLost(endpointId: String) {
+            scope.launch {
+                if (discoveredNames.remove(endpointId) != null) {
+                    _state.update {
+                        it.copy(discoveredHosts = discoveredNames.map { (id, name) -> DiscoveredHost(id, name) })
+                    }
+                }
+            }
+        }
+
+        override fun onConnectionInitiated(
+            endpointId: String,
+            endpointName: String,
+            authenticationDigits: String
+        ) {
+            scope.launch {
+                val role = _state.value.role
+                if (role == GroupRole.NONE) return@launch
+                knownNames[endpointId] = endpointName
+                pendingAuth[endpointId] = PendingConnection(
+                    endpointId = endpointId,
+                    name = endpointName,
+                    authenticationDigits = authenticationDigits,
+                    incoming = role == GroupRole.HOST
+                )
+                publishPending()
+            }
+        }
+
+        override fun onConnectionResult(endpointId: String, statusCode: Int) {
+            scope.launch { handleConnectionResult(endpointId, statusCode) }
+        }
+
+        override fun onDisconnected(endpointId: String) {
+            scope.launch { handleDisconnected(endpointId) }
+        }
+
+        override fun onPayloadReceived(endpointId: String, payload: Payload) {
+            scope.launch { handlePayloadReceived(endpointId, payload) }
+        }
+
+        override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
+            scope.launch { handlePayloadTransferUpdate(endpointId, update) }
+        }
+    }
+
+    private fun publishPending() {
+        _state.update { it.copy(pendingConnections = pendingAuth.values.toList()) }
+    }
+
+    private fun updatePeersState() {
+        _state.update {
+            it.copy(peers = peerNames.map { (id, name) -> GroupPeer(id, name) })
+        }
+    }
+
+    private fun handleConnectionResult(endpointId: String, statusCode: Int) {
+        val role = _state.value.role
+        val name = knownNames[endpointId] ?: "Device"
+        if (statusCode != ConnectionsStatusCodes.STATUS_OK) {
+            pendingAuth.remove(endpointId)
+            knownNames.remove(endpointId)
+            publishPending()
+            when (role) {
+                GroupRole.HOST -> _state.update {
+                    it.copy(statusMessage = "Connection to $name failed.")
+                }
+                GroupRole.FOLLOWER -> if (hostEndpointId == null) {
+                    _state.update {
+                        it.copy(
+                            phase = GroupPhase.DISCOVERING,
+                            statusMessage = "Connection to $name failed."
+                        )
+                    }
+                }
+                GroupRole.NONE -> Unit
+            }
+            return
+        }
+        when (role) {
+            GroupRole.HOST -> {
+                pendingAuth.remove(endpointId)
+                peerNames[endpointId] = name
+                publishPending()
+                updatePeersState()
+                _state.update { it.copy(statusMessage = "$name joined the session.") }
+                val share = activeTrack
+                if (share != null && endpointId !in share.ready) {
+                    share.awaiting.add(endpointId)
+                    if (!share.syncStarted) {
+                        _state.update { it.copy(phase = GroupPhase.TRANSFERRING) }
+                    }
+                    announceAndSendFile(endpointId, share)
+                }
+            }
+            GroupRole.FOLLOWER -> {
+                pendingAuth.remove(endpointId)
+                discoveredNames.clear()
+                transport.stopDiscovery()
+                hostEndpointId = endpointId
+                transportJob?.cancel()
+                transportJob = null
+                transferTimeoutJob?.cancel()
+                transferTimeoutJob = null
+                preparedTransferId = null
+                followerLocalPath = null
+                announcedTrack = null
+                incomingFilePayload = null
+                incomingFilePayloadEndpoint = null
+                incomingFileCompleted = false
+                transferProcessingStarted = false
+                controller.runBypassingGate {
+                    controller.pausePlayback()
+                    controller.resetPlaybackSpeed()
+                }
+                _state.update {
+                    it.copy(
+                        phase = GroupPhase.CONNECTED,
+                        discoveredHosts = emptyList(),
+                        pendingConnections = emptyList(),
+                        connectedHostName = name,
+                        currentTrack = null,
+                        transferProgress = null,
+                        readyPeerCount = 0,
+                        isPlaying = false,
+                        scheduledAtLocalMs = null,
+                        scheduledActionLabel = null,
+                        driftMs = 0L,
+                        statusMessage = "Connected to $name",
+                        lastError = null
+                    )
+                }
+                send(endpointId, HelloMessage(localName))
+                startClockSync()
+            }
+            GroupRole.NONE -> Unit
+        }
+    }
+
+    private fun handleDisconnected(endpointId: String) {
+        val role = _state.value.role
+        if (role == GroupRole.FOLLOWER && endpointId == hostEndpointId) {
+            val hostName = _state.value.connectedHostName ?: knownNames[endpointId] ?: "host"
+            transport.cleanup()
+            controller.runBypassingGate {
+                controller.resetPlaybackSpeed()
+                controller.clearQueue()
+            }
+            resetToIdle("Disconnected from $hostName. The group session ended.")
+            return
+        }
+        if (role != GroupRole.HOST) return
+
+        val share = activeTrack
+        val removedName = peerNames.remove(endpointId) ?: knownNames.remove(endpointId)
+        pendingAuth.remove(endpointId)
+        knownNames.remove(endpointId)
+        uploadProgress.remove(endpointId)
+        publishPending()
+        updatePeersState()
+
+        if (share != null) {
+            share.ready.remove(endpointId)
+            share.awaiting.remove(endpointId)
+            if (!share.syncStarted) {
+                if (share.awaiting.isEmpty()) {
+                    if (share.ready.isNotEmpty()) {
+                        startInitialPlayback(share)
+                    } else {
+                        transferTimeoutJob?.cancel()
+                        transferTimeoutJob = null
+                        activeTrack = null
+                        _state.update {
+                            it.copy(
+                                phase = GroupPhase.CONNECTED,
+                                currentTrack = null,
+                                transferProgress = null,
+                                isPlaying = false,
+                                readyPeerCount = 0
+                            )
+                        }
+                    }
+                } else {
+                    publishHostUploadProgress()
+                }
+            } else {
+                _state.update { it.copy(readyPeerCount = share.ready.size) }
+                if (share.ready.isEmpty()) stopSyncBeats()
+            }
+        }
+        if (removedName != null) {
+            _state.update { it.copy(statusMessage = "$removedName left the session.") }
+        }
+    }
+
+    private fun handlePayloadReceived(endpointId: String, payload: Payload) {
+        when (payload.type) {
+            Payload.Type.BYTES -> {
+                val bytes = payload.asBytes() ?: return
+                val text = bytes.toString(Charsets.UTF_8)
+                val message = runCatching {
+                    json.decodeFromString<GroupWireMessage>(text)
+                }.getOrNull() ?: return
+                handleMessage(endpointId, message)
+            }
+            Payload.Type.FILE -> {
+                if (_state.value.role == GroupRole.FOLLOWER && endpointId == hostEndpointId) {
+                    incomingFilePayload = payload
+                    incomingFilePayloadEndpoint = endpointId
+                    incomingFileCompleted = false
+                    transferProcessingStarted = false
+                    maybeStartIncomingCopy()
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun handlePayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
+        when (_state.value.role) {
+            GroupRole.HOST -> {
+                when (update.status) {
+                    PayloadTransferUpdate.Status.IN_PROGRESS -> {
+                        uploadProgress[endpointId] = update.bytesTransferred to update.totalBytes
+                        publishHostUploadProgress()
+                    }
+                    else -> {
+                        uploadProgress.remove(endpointId)
+                        publishHostUploadProgress()
+                    }
+                }
+            }
+            GroupRole.FOLLOWER -> {
+                if (endpointId != hostEndpointId) return
+                val payload = incomingFilePayload ?: return
+                if (payload.id != update.payloadId) return
+                when (update.status) {
+                    PayloadTransferUpdate.Status.IN_PROGRESS -> {
+                        val progress = if (update.totalBytes > 0L) {
+                            (update.bytesTransferred.toFloat() / update.totalBytes).coerceIn(0f, 1f)
+                        } else 0f
+                        _state.update { it.copy(transferProgress = progress) }
+                    }
+                    PayloadTransferUpdate.Status.SUCCESS -> {
+                        incomingFileCompleted = true
+                        _state.update { it.copy(transferProgress = 1f) }
+                        maybeStartIncomingCopy()
+                    }
+                    else -> {
+                        incomingFileCompleted = false
+                        transferProcessingStarted = false
+                        announcedTrack?.let { info ->
+                            send(endpointId, TrackReadyMessage(info.transferId, ok = false, reason = "File transfer failed"))
+                        }
+                        _state.update {
+                            it.copy(
+                                phase = GroupPhase.CONNECTED,
+                                transferProgress = null,
+                                lastError = "File transfer failed."
+                            )
+                        }
+                    }
+                }
+            }
+            GroupRole.NONE -> Unit
+        }
+    }
+
+    private fun publishHostUploadProgress() {
+        val total = uploadProgress.values.sumOf { it.second }
+        val done = uploadProgress.values.sumOf { it.first }
+        val progress = if (total > 0L) (done.toFloat() / total).coerceIn(0f, 1f) else null
+        _state.update { it.copy(transferProgress = progress) }
+    }
+
+    private fun handleMessage(endpointId: String, message: GroupWireMessage) {
+        when (message) {
+            is ClockPingMessage -> {
+                if (_state.value.role == GroupRole.HOST) {
+                    val t1 = System.currentTimeMillis()
+                    send(
+                        endpointId,
+                        ClockPongMessage(message.pingId, message.t0EpochMs, t1, System.currentTimeMillis())
+                    )
+                }
+            }
+            is ClockPongMessage -> {
+                if (_state.value.role == GroupRole.FOLLOWER && endpointId == hostEndpointId) {
+                    onClockPong(message)
+                }
+            }
+            is HelloMessage -> {
+                if (_state.value.role == GroupRole.HOST && endpointId in peerNames) {
+                    peerNames[endpointId] = message.deviceName.take(40)
+                    updatePeersState()
+                }
+            }
+            is TrackAnnounceMessage -> {
+                if (_state.value.role == GroupRole.FOLLOWER && endpointId == hostEndpointId) {
+                    onTrackAnnounce(message)
+                }
+            }
+            is TrackReadyMessage -> {
+                if (_state.value.role == GroupRole.HOST) onTrackReady(endpointId, message)
+            }
+            is TransportCommandMessage -> {
+                if (_state.value.role == GroupRole.FOLLOWER && endpointId == hostEndpointId) {
+                    onFollowerTransport(message)
+                }
+            }
+            is ControlRequestMessage -> {
+                if (_state.value.role == GroupRole.HOST) onControlRequest(endpointId, message)
+            }
+            is SyncBeatMessage -> {
+                if (_state.value.role == GroupRole.FOLLOWER && endpointId == hostEndpointId) {
+                    onSyncBeat(message)
+                }
+            }
+        }
+    }
+
+    private fun onControlRequest(endpointId: String, message: ControlRequestMessage) {
+        if (_state.value.role != GroupRole.HOST || endpointId !in peerNames) return
+        val share = activeTrack
+        val ready = share?.syncStarted == true
+        when (message.action) {
+            ControlAction.TOGGLE -> if (ready) {
+                if (controller.playbackState.value.isPlaying) hostPause() else hostResume()
+            }
+            ControlAction.PAUSE -> if (ready) hostPause()
+            ControlAction.RESUME -> if (ready) hostResume()
+            ControlAction.SEEK -> if (ready) hostSeek(message.positionMs)
+            ControlAction.STOP -> if (share != null) hostStop()
+            ControlAction.SKIP_NEXT -> if (ready) hostSkip(next = true)
+            ControlAction.SKIP_PREVIOUS -> if (ready) hostSkip(next = false)
+        }
+    }
+
+    private fun send(endpointId: String, message: GroupWireMessage) {
+        val text = runCatching { json.encodeToString<GroupWireMessage>(message) }.getOrElse { error ->
+            Log.w(TAG, "Failed to encode ${message::class.simpleName}: ${error.message}")
+            return
+        }
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size > GroupProtocol.MAX_BYTES_PAYLOAD) {
+            Log.w(TAG, "Dropping oversized ${message::class.simpleName}: ${bytes.size} bytes")
+            return
+        }
+        runCatching { transport.sendBytes(endpointId, bytes) }.onFailure { error ->
+            Log.w(TAG, "Failed to send ${message::class.simpleName}: ${error.message}")
+        }
+    }
+
+    private fun sanitizeTransferId(id: String): String =
+        id.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+            .take(64)
+            .ifBlank { UUID.randomUUID().toString() }
+
+    private fun resetToIdle(error: String? = null) {
+        transportJob?.cancel()
+        transportJob = null
+        transferTimeoutJob?.cancel()
+        transferTimeoutJob = null
+        syncBeatJob?.cancel()
+        syncBeatJob = null
+        clockJob?.cancel()
+        clockJob = null
+        pendingPings.clear()
+        pendingHostCommand = null
+        uploadProgress.clear()
+        activeTrack = null
+        activeLocalItemPath = null
+        preparedTransferId = null
+        followerLocalPath = null
+        announcedTrack = null
+        incomingFilePayload = null
+        incomingFilePayloadEndpoint = null
+        incomingFileCompleted = false
+        transferProcessingStarted = false
+        peerNames.clear()
+        knownNames.clear()
+        pendingAuth.clear()
+        discoveredNames.clear()
+        hostEndpointId = null
+        clockOffsetMs = 0.0
+        clockBestRttMs = Long.MAX_VALUE
+        clockHasSample = false
+        lastClockAcceptMs = 0L
+        _state.value = GroupPlaybackState(localDeviceName = localName, lastError = error)
+    }
+
+    init {
+        // Declared at the end of the class so every property above is initialized first.
+        transport.listener = transportListener
+        controller.commandHandler = { command -> handleCommand(command) }
+        controller.onCurrentItemTransition = { reason ->
+            // Post to the main looper so we never re-enter ExoPlayer inside its own callback.
+            scope.launch(Dispatchers.Main) { onControllerItemTransition(reason) }
+        }
+    }
+}

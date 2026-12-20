@@ -9,6 +9,10 @@
 # Keep serialization
 -keepclassmembers class kotlinx.serialization.json.** { *; }
 
+# Keep group playback wire protocol classes (kotlinx.serialization)
+-keep class com.mymusicplayer.data.group.** { *; }
+-keepclassmembers class com.mymusicplayer.data.group.** { *; }
+
 # Missing AWT classes from jAudiotagger
 -dontwarn java.awt.**
 -dontwarn javax.imageio.**
