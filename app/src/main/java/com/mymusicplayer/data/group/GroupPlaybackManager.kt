@@ -23,6 +23,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
 
@@ -75,6 +78,27 @@ class GroupPlaybackManager(
 
     private val _state = MutableStateFlow(GroupPlaybackState(localDeviceName = localName))
     val state: StateFlow<GroupPlaybackState> = _state.asStateFlow()
+
+    private val diagnosticTimeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    /**
+     * Appends a timestamped line to the rolling diagnostics list shown in the
+     * Group Playback screen. Useful for debugging Nearby discovery on devices
+     * where adb logcat is not available.
+     */
+    private fun appendDiagnostic(message: String) {
+        val line = "${diagnosticTimeFormat.format(Date())} $message"
+        Log.d(TAG, message)
+        _state.update { current ->
+            current.copy(diagnostics = (current.diagnostics + line).takeLast(80))
+        }
+    }
+
+    private fun resetDiagnostics(title: String) {
+        _state.update { it.copy(diagnostics = emptyList()) }
+        appendDiagnostic("=== $title ===")
+        GroupPermissions.diagnosticSummary(appContext).forEach(::appendDiagnostic)
+    }
 
     // ── Connection bookkeeping ──
     private val peerNames = linkedMapOf<String, String>()
@@ -135,8 +159,15 @@ class GroupPlaybackManager(
 
     fun startHosting() {
         if (_state.value.isInSession) return
+        resetDiagnostics("Start hosting as $localName")
         if (!transport.isPlayServicesAvailable()) {
+            appendDiagnostic("Google Play Services unavailable")
             _state.update { it.copy(phase = GroupPhase.ERROR, lastError = PLAY_SERVICES_MESSAGE) }
+            return
+        }
+        GroupPermissions.radiosUnavailableMessage(appContext)?.let { message ->
+            appendDiagnostic("Radio preflight failed: $message")
+            _state.update { it.copy(phase = GroupPhase.ERROR, lastError = message) }
             return
         }
         _state.update {
@@ -148,11 +179,19 @@ class GroupPlaybackManager(
                 statusMessage = "Waiting for nearby devices to join…"
             )
         }
+        appendDiagnostic("Calling Nearby startAdvertising (service=${GroupProtocol.SERVICE_ID}, strategy=P2P_STAR)")
         val started = runCatching { transport.startAdvertising(localName) }.getOrElse { error ->
+            appendDiagnostic("startAdvertising threw: ${error.message}")
             resetToIdle("Could not start hosting: ${error.message ?: "Nearby error"}")
             return
         }
+        started.addOnSuccessListener {
+            Log.i(TAG, "startAdvertising succeeded")
+            appendDiagnostic("Nearby startAdvertising succeeded")
+        }
         started.addOnFailureListener { error ->
+            Log.w(TAG, "startAdvertising failed", error)
+            appendDiagnostic("Nearby startAdvertising FAILED: ${error.message ?: error.javaClass.simpleName}")
             scope.launch {
                 if (_state.value.role == GroupRole.HOST && peerNames.isEmpty()) {
                     transport.cleanup()
@@ -164,8 +203,15 @@ class GroupPlaybackManager(
 
     fun startJoining() {
         if (_state.value.isInSession) return
+        resetDiagnostics("Start joining as $localName")
         if (!transport.isPlayServicesAvailable()) {
+            appendDiagnostic("Google Play Services unavailable")
             _state.update { it.copy(phase = GroupPhase.ERROR, lastError = PLAY_SERVICES_MESSAGE) }
+            return
+        }
+        GroupPermissions.radiosUnavailableMessage(appContext)?.let { message ->
+            appendDiagnostic("Radio preflight failed: $message")
+            _state.update { it.copy(phase = GroupPhase.ERROR, lastError = message) }
             return
         }
         _state.update {
@@ -179,11 +225,19 @@ class GroupPlaybackManager(
                 statusMessage = "Looking for nearby hosts…"
             )
         }
+        appendDiagnostic("Calling Nearby startDiscovery (service=${GroupProtocol.SERVICE_ID}, strategy=P2P_STAR)")
         val started = runCatching { transport.startDiscovery() }.getOrElse { error ->
+            appendDiagnostic("startDiscovery threw: ${error.message}")
             resetToIdle("Could not start scanning: ${error.message ?: "Nearby error"}")
             return
         }
+        started.addOnSuccessListener {
+            Log.i(TAG, "startDiscovery succeeded")
+            appendDiagnostic("Nearby startDiscovery succeeded")
+        }
         started.addOnFailureListener { error ->
+            Log.w(TAG, "startDiscovery failed", error)
+            appendDiagnostic("Nearby startDiscovery FAILED: ${error.message ?: error.javaClass.simpleName}")
             scope.launch {
                 if (_state.value.role == GroupRole.FOLLOWER && hostEndpointId == null) {
                     transport.cleanup()
@@ -1186,6 +1240,7 @@ class GroupPlaybackManager(
     private val transportListener = object : NearbyGroupTransport.Listener {
         override fun onEndpointFound(endpointId: String, endpointName: String) {
             scope.launch {
+                appendDiagnostic("Endpoint found: \"$endpointName\" ($endpointId)")
                 if (_state.value.role != GroupRole.FOLLOWER || hostEndpointId != null) return@launch
                 discoveredNames[endpointId] = endpointName
                 _state.update {
@@ -1196,6 +1251,8 @@ class GroupPlaybackManager(
 
         override fun onEndpointLost(endpointId: String) {
             scope.launch {
+                val name = discoveredNames[endpointId] ?: knownNames[endpointId] ?: endpointId
+                appendDiagnostic("Endpoint lost: \"$name\"")
                 if (discoveredNames.remove(endpointId) != null) {
                     _state.update {
                         it.copy(discoveredHosts = discoveredNames.map { (id, name) -> DiscoveredHost(id, name) })
@@ -1211,6 +1268,7 @@ class GroupPlaybackManager(
         ) {
             scope.launch {
                 val role = _state.value.role
+                appendDiagnostic("Connection initiated with \"$endpointName\" (role=$role, code=$authenticationDigits)")
                 if (role == GroupRole.NONE) return@launch
                 knownNames[endpointId] = endpointName
                 pendingAuth[endpointId] = PendingConnection(
@@ -1224,15 +1282,26 @@ class GroupPlaybackManager(
         }
 
         override fun onConnectionResult(endpointId: String, statusCode: Int) {
-            scope.launch { handleConnectionResult(endpointId, statusCode) }
+            scope.launch {
+                val name = knownNames[endpointId] ?: endpointId
+                appendDiagnostic("Connection result with \"$name\": status=$statusCode")
+                handleConnectionResult(endpointId, statusCode)
+            }
         }
 
         override fun onDisconnected(endpointId: String) {
-            scope.launch { handleDisconnected(endpointId) }
+            scope.launch {
+                val name = knownNames[endpointId] ?: peerNames[endpointId] ?: endpointId
+                appendDiagnostic("Disconnected from \"$name\"")
+                handleDisconnected(endpointId)
+            }
         }
 
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
-            scope.launch { handlePayloadReceived(endpointId, payload) }
+            scope.launch {
+                appendDiagnostic("Payload received from $endpointId: type=${payload.type}")
+                handlePayloadReceived(endpointId, payload)
+            }
         }
 
         override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
@@ -1438,6 +1507,7 @@ class GroupPlaybackManager(
                         _state.update { it.copy(transferProgress = progress) }
                     }
                     PayloadTransferUpdate.Status.SUCCESS -> {
+                        appendDiagnostic("Incoming file transfer complete (${update.totalBytes} bytes)")
                         incomingFileCompleted = true
                         _state.update { it.copy(transferProgress = 1f) }
                         maybeStartIncomingCopy()
@@ -1470,6 +1540,9 @@ class GroupPlaybackManager(
     }
 
     private fun handleMessage(endpointId: String, message: GroupWireMessage) {
+        if (message !is ClockPingMessage && message !is ClockPongMessage && message !is SyncBeatMessage) {
+            appendDiagnostic("Received ${message::class.simpleName} from $endpointId")
+        }
         when (message) {
             is ClockPingMessage -> {
                 if (_state.value.role == GroupRole.HOST) {
@@ -1542,9 +1615,19 @@ class GroupPlaybackManager(
             Log.w(TAG, "Dropping oversized ${message::class.simpleName}: ${bytes.size} bytes")
             return
         }
-        runCatching { transport.sendBytes(endpointId, bytes) }.onFailure { error ->
-            Log.w(TAG, "Failed to send ${message::class.simpleName}: ${error.message}")
-        }
+        val name = message::class.simpleName
+        runCatching { transport.sendBytes(endpointId, bytes) }
+            .onSuccess { task ->
+                Log.d(TAG, "Queued $name -> $endpointId (${bytes.size} bytes)")
+                task.addOnFailureListener { error ->
+                    Log.w(TAG, "Failed to send $name -> $endpointId: ${error.message}")
+                    scope.launch { appendDiagnostic("Failed to send $name: ${error.message ?: error.javaClass.simpleName}") }
+                }
+            }
+            .onFailure { error ->
+                Log.w(TAG, "Failed to send $name -> $endpointId: ${error.message}")
+                appendDiagnostic("Failed to send $name: ${error.message ?: error.javaClass.simpleName}")
+            }
     }
 
     private fun sanitizeTransferId(id: String): String =
@@ -1582,7 +1665,11 @@ class GroupPlaybackManager(
         clockBestRttMs = Long.MAX_VALUE
         clockHasSample = false
         lastClockAcceptMs = 0L
-        _state.value = GroupPlaybackState(localDeviceName = localName, lastError = error)
+        _state.value = GroupPlaybackState(
+            localDeviceName = localName,
+            lastError = error,
+            diagnostics = _state.value.diagnostics
+        )
     }
 
     init {

@@ -1,6 +1,7 @@
 package com.mymusicplayer.data.group
 
 import android.content.Context
+import android.util.Log
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.nearby.Nearby
@@ -25,6 +26,10 @@ import java.io.File
  */
 class NearbyGroupTransport(context: Context) {
 
+    private companion object {
+        private const val TAG = "GroupTransport"
+    }
+
     interface Listener {
         fun onEndpointFound(endpointId: String, endpointName: String)
         fun onEndpointLost(endpointId: String)
@@ -44,6 +49,7 @@ class NearbyGroupTransport(context: Context) {
 
     private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, connectionInfo: ConnectionInfo) {
+            Log.d(TAG, "onConnectionInitiated endpoint=$endpointId name=${connectionInfo.endpointName}")
             listener?.onConnectionInitiated(
                 endpointId,
                 connectionInfo.endpointName,
@@ -52,16 +58,19 @@ class NearbyGroupTransport(context: Context) {
         }
 
         override fun onConnectionResult(endpointId: String, resolution: ConnectionResolution) {
+            Log.d(TAG, "onConnectionResult endpoint=$endpointId status=${resolution.status.statusCode}")
             listener?.onConnectionResult(endpointId, resolution.status.statusCode)
         }
 
         override fun onDisconnected(endpointId: String) {
+            Log.d(TAG, "onDisconnected endpoint=$endpointId")
             listener?.onDisconnected(endpointId)
         }
     }
 
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
+            Log.d(TAG, "onPayloadReceived endpoint=$endpointId type=${payload.type}")
             listener?.onPayloadReceived(endpointId, payload)
         }
 
@@ -72,10 +81,12 @@ class NearbyGroupTransport(context: Context) {
 
     private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
+            Log.d(TAG, "onEndpointFound endpoint=$endpointId name=${info.endpointName} service=${info.serviceId}")
             listener?.onEndpointFound(endpointId, info.endpointName)
         }
 
         override fun onEndpointLost(endpointId: String) {
+            Log.d(TAG, "onEndpointLost endpoint=$endpointId")
             listener?.onEndpointLost(endpointId)
         }
     }
@@ -86,6 +97,7 @@ class NearbyGroupTransport(context: Context) {
     }
 
     fun startAdvertising(localName: String): Task<Void> {
+        Log.d(TAG, "startAdvertising name=$localName service=${GroupProtocol.SERVICE_ID} strategy=$strategy")
         val options = AdvertisingOptions.Builder().setStrategy(strategy).build()
         return client.startAdvertising(
             GroupProtocol.SERVICE_ID,
@@ -96,6 +108,7 @@ class NearbyGroupTransport(context: Context) {
     }
 
     fun startDiscovery(): Task<Void> {
+        Log.d(TAG, "startDiscovery service=${GroupProtocol.SERVICE_ID} strategy=$strategy")
         val options = DiscoveryOptions.Builder().setStrategy(strategy).build()
         return client.startDiscovery(
             GroupProtocol.SERVICE_ID,
@@ -105,6 +118,7 @@ class NearbyGroupTransport(context: Context) {
     }
 
     fun stopDiscovery() {
+        Log.d(TAG, "stopDiscovery")
         runCatching { client.stopDiscovery() }
     }
 
@@ -130,6 +144,7 @@ class NearbyGroupTransport(context: Context) {
     }
 
     fun cleanup() {
+        Log.d(TAG, "cleanup")
         runCatching { client.stopAdvertising() }
         runCatching { client.stopDiscovery() }
         runCatching { client.stopAllEndpoints() }

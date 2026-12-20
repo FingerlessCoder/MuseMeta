@@ -246,7 +246,9 @@ data class GroupPlaybackState(
     val clockOffsetMs: Double = 0.0,
     val clockSynced: Boolean = false,
     val statusMessage: String? = null,
-    val lastError: String? = null
+    val lastError: String? = null,
+    /** Rolling in-app diagnostic log for debugging Nearby discovery on-device. */
+    val diagnostics: List<String> = emptyList()
 ) {
     val isInSession: Boolean get() = role != GroupRole.NONE
 }
