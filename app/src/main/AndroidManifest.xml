@@ -18,12 +18,11 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- Nearby Connections (offline group playback) -->
-    <uses-permission
-        android:name="android.permission.ACCESS_WIFI_STATE"
-        android:maxSdkVersion="32" />
-    <uses-permission
-        android:name="android.permission.CHANGE_WIFI_STATE"
-        android:maxSdkVersion="32" />
+    <!-- Not capped by maxSdkVersion: Nearby still checks ACCESS_WIFI_STATE on
+         Android 13+ (newer OS releases return 8032 MISSING_PERMISSION_ACCESS_WIFI_STATE
+         when the maxSdkVersion=32 declaration drops it from the package). -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission
         android:name="android.permission.BLUETOOTH"
         android:maxSdkVersion="30" />
