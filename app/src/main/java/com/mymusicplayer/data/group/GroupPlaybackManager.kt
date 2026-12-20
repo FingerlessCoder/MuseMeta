@@ -3,9 +3,6 @@ package com.mymusicplayer.data.group
 import android.content.Context
 import android.os.Build
 import android.util.Log
-import com.google.android.gms.nearby.connection.ConnectionsStatusCodes
-import com.google.android.gms.nearby.connection.Payload
-import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.mymusicplayer.data.audio.MusicPlayerController
 import com.mymusicplayer.data.audio.PlaybackCommand
 import kotlinx.coroutines.CoroutineScope
@@ -61,13 +58,13 @@ class GroupPlaybackManager(
         private const val SEEK_END_GUARD_MS = 2_000L
         private const val PAUSED_SEEK_TOLERANCE_MS = 120L
 
-        private const val PLAY_SERVICES_MESSAGE =
-            "Group playback uses Nearby Connections, which needs Google Play Services on this device."
+        private const val TRANSPORT_UNAVAILABLE_MESSAGE =
+            "Group playback is unavailable: neither Nearby Connections nor local Wi-Fi networking could start."
     }
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val transport = NearbyGroupTransport(appContext)
+    private val transport: GroupTransport = CompositeGroupTransport(appContext)
     private val json = Json {
         classDiscriminator = "type"
         ignoreUnknownKeys = true
@@ -150,7 +147,7 @@ class GroupPlaybackManager(
     private var announcedTrack: GroupTrackInfo? = null
     private var followerLocalPath: String? = null
     private var preparedTransferId: String? = null
-    private var incomingFilePayload: Payload? = null
+    private var incomingFileTemp: File? = null
     private var incomingFilePayloadEndpoint: String? = null
     private var incomingFileCompleted = false
     private var transferProcessingStarted = false
@@ -160,9 +157,9 @@ class GroupPlaybackManager(
     fun startHosting() {
         if (_state.value.isInSession) return
         resetDiagnostics("Start hosting as $localName")
-        if (!transport.isPlayServicesAvailable()) {
-            appendDiagnostic("Google Play Services unavailable")
-            _state.update { it.copy(phase = GroupPhase.ERROR, lastError = PLAY_SERVICES_MESSAGE) }
+        if (!transport.isAvailable()) {
+            appendDiagnostic("No group transport available")
+            _state.update { it.copy(phase = GroupPhase.ERROR, lastError = TRANSPORT_UNAVAILABLE_MESSAGE) }
             return
         }
         GroupPermissions.radiosUnavailableMessage(appContext)?.let { message ->
@@ -179,23 +176,23 @@ class GroupPlaybackManager(
                 statusMessage = "Waiting for nearby devices to join…"
             )
         }
-        appendDiagnostic("Calling Nearby startAdvertising (service=${GroupProtocol.SERVICE_ID}, strategy=P2P_STAR)")
+        appendDiagnostic("Calling group transports startAdvertising (Nearby + LAN)")
         val started = runCatching { transport.startAdvertising(localName) }.getOrElse { error ->
             appendDiagnostic("startAdvertising threw: ${error.message}")
-            resetToIdle("Could not start hosting: ${error.message ?: "Nearby error"}")
+            resetToIdle("Could not start hosting: ${error.message ?: "transport error"}")
             return
         }
         started.addOnSuccessListener {
             Log.i(TAG, "startAdvertising succeeded")
-            appendDiagnostic("Nearby startAdvertising succeeded")
+            appendDiagnostic("Group transports startAdvertising started")
         }
         started.addOnFailureListener { error ->
             Log.w(TAG, "startAdvertising failed", error)
-            appendDiagnostic("Nearby startAdvertising FAILED: ${error.message ?: error.javaClass.simpleName}")
+            appendDiagnostic("startAdvertising FAILED: ${error.message ?: error.javaClass.simpleName}")
             scope.launch {
                 if (_state.value.role == GroupRole.HOST && peerNames.isEmpty()) {
                     transport.cleanup()
-                    resetToIdle("Could not start hosting: ${error.message ?: "Nearby error"}")
+                    resetToIdle("Could not start hosting: ${error.message ?: "transport error"}")
                 }
             }
         }
@@ -204,9 +201,9 @@ class GroupPlaybackManager(
     fun startJoining() {
         if (_state.value.isInSession) return
         resetDiagnostics("Start joining as $localName")
-        if (!transport.isPlayServicesAvailable()) {
-            appendDiagnostic("Google Play Services unavailable")
-            _state.update { it.copy(phase = GroupPhase.ERROR, lastError = PLAY_SERVICES_MESSAGE) }
+        if (!transport.isAvailable()) {
+            appendDiagnostic("No group transport available")
+            _state.update { it.copy(phase = GroupPhase.ERROR, lastError = TRANSPORT_UNAVAILABLE_MESSAGE) }
             return
         }
         GroupPermissions.radiosUnavailableMessage(appContext)?.let { message ->
@@ -225,23 +222,23 @@ class GroupPlaybackManager(
                 statusMessage = "Looking for nearby hosts…"
             )
         }
-        appendDiagnostic("Calling Nearby startDiscovery (service=${GroupProtocol.SERVICE_ID}, strategy=P2P_STAR)")
+        appendDiagnostic("Calling group transports startDiscovery (Nearby + LAN, service=${GroupProtocol.SERVICE_ID})")
         val started = runCatching { transport.startDiscovery() }.getOrElse { error ->
             appendDiagnostic("startDiscovery threw: ${error.message}")
-            resetToIdle("Could not start scanning: ${error.message ?: "Nearby error"}")
+            resetToIdle("Could not start scanning: ${error.message ?: "transport error"}")
             return
         }
         started.addOnSuccessListener {
             Log.i(TAG, "startDiscovery succeeded")
-            appendDiagnostic("Nearby startDiscovery succeeded")
+            appendDiagnostic("Group transports startDiscovery started")
         }
         started.addOnFailureListener { error ->
             Log.w(TAG, "startDiscovery failed", error)
-            appendDiagnostic("Nearby startDiscovery FAILED: ${error.message ?: error.javaClass.simpleName}")
+            appendDiagnostic("startDiscovery FAILED: ${error.message ?: error.javaClass.simpleName}")
             scope.launch {
                 if (_state.value.role == GroupRole.FOLLOWER && hostEndpointId == null) {
                     transport.cleanup()
-                    resetToIdle("Could not start scanning: ${error.message ?: "Nearby error"}")
+                    resetToIdle("Could not start scanning: ${error.message ?: "transport error"}")
                 }
             }
         }
@@ -603,12 +600,8 @@ class GroupPlaybackManager(
             )
         )
         val task = transport.sendFile(endpointId, share.file)
-        if (task == null) {
-            onPeerTransferFailed(endpointId, share, "Could not send file")
-        } else {
-            task.addOnFailureListener { error ->
-                scope.launch { onPeerTransferFailed(endpointId, share, error.message ?: "Could not send file") }
-            }
+        task.addOnFailureListener { error ->
+            scope.launch { onPeerTransferFailed(endpointId, share, error.message ?: "Could not send file") }
         }
     }
 
@@ -1015,10 +1008,7 @@ class GroupPlaybackManager(
             transportJob = null
             preparedTransferId = null
             followerLocalPath = null
-            incomingFilePayload = null
-            incomingFilePayloadEndpoint = null
-            incomingFileCompleted = false
-            transferProcessingStarted = false
+            clearIncomingTransfer()
         }
         announcedTrack = info
         _state.update {
@@ -1035,33 +1025,38 @@ class GroupPlaybackManager(
         maybeStartIncomingCopy()
     }
 
+    private fun clearIncomingTransfer() {
+        incomingFileTemp?.let { temp -> runCatching { if (temp.exists()) temp.delete() } }
+        incomingFileTemp = null
+        incomingFilePayloadEndpoint = null
+        incomingFileCompleted = false
+        transferProcessingStarted = false
+    }
+
     private fun maybeStartIncomingCopy() {
         if (_state.value.role != GroupRole.FOLLOWER) return
         val info = announcedTrack ?: return
-        val payload = incomingFilePayload ?: return
+        val temp = incomingFileTemp ?: return
         if (!incomingFileCompleted || transferProcessingStarted) return
         if (incomingFilePayloadEndpoint != hostEndpointId) return
         transferProcessingStarted = true
-        copyIncomingFile(payload, info)
+        copyIncomingFile(temp, info)
     }
 
-    private fun copyIncomingFile(payload: Payload, info: GroupTrackInfo) {
+    private fun copyIncomingFile(temp: File, info: GroupTrackInfo) {
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val filePayload = payload.asFile() ?: error("Not a file payload")
-                    val uri = filePayload.asUri() ?: error("Received file has no URI")
                     val directory = File(appContext.filesDir, "group_playback").apply { mkdirs() }
                     val extension = info.fileName.substringAfterLast('.', "")
                         .filter { it.isLetterOrDigit() }
                         .take(5)
                         .ifBlank { "audio" }
                     val outFile = File(directory, "${sanitizeTransferId(info.transferId)}.$extension")
-                    appContext.contentResolver.openInputStream(uri).use { input ->
-                        if (input == null) error("Cannot open received file")
+                    temp.inputStream().use { input ->
                         outFile.outputStream().use { output -> input.copyTo(output) }
                     }
-                    runCatching { appContext.contentResolver.delete(uri, null, null) }
+                    runCatching { temp.delete() }
                     if (outFile.length() <= 0L) error("Received file is empty")
                     outFile
                 }
@@ -1237,7 +1232,7 @@ class GroupPlaybackManager(
 
     // ── Transport callbacks ─────────────────────────────────────────────────
 
-    private val transportListener = object : NearbyGroupTransport.Listener {
+    private val transportListener = object : GroupTransport.Listener {
         override fun onEndpointFound(endpointId: String, endpointName: String) {
             scope.launch {
                 appendDiagnostic("Endpoint found: \"$endpointName\" ($endpointId)")
@@ -1281,11 +1276,11 @@ class GroupPlaybackManager(
             }
         }
 
-        override fun onConnectionResult(endpointId: String, statusCode: Int) {
+        override fun onConnectionResult(endpointId: String, ok: Boolean) {
             scope.launch {
                 val name = knownNames[endpointId] ?: endpointId
-                appendDiagnostic("Connection result with \"$name\": status=$statusCode")
-                handleConnectionResult(endpointId, statusCode)
+                appendDiagnostic("Connection result with \"$name\": ok=$ok")
+                handleConnectionResult(endpointId, ok)
             }
         }
 
@@ -1297,15 +1292,34 @@ class GroupPlaybackManager(
             }
         }
 
-        override fun onPayloadReceived(endpointId: String, payload: Payload) {
-            scope.launch {
-                appendDiagnostic("Payload received from $endpointId: type=${payload.type}")
-                handlePayloadReceived(endpointId, payload)
-            }
+        override fun onBytesReceived(endpointId: String, bytes: ByteArray) {
+            handleBytesReceived(endpointId, bytes)
         }
 
-        override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
-            scope.launch { handlePayloadTransferUpdate(endpointId, update) }
+        override fun onIncomingFileProgress(
+            endpointId: String,
+            payloadId: Long,
+            bytesTransferred: Long,
+            totalBytes: Long
+        ) {
+            handleIncomingFileProgress(endpointId, bytesTransferred, totalBytes)
+        }
+
+        override fun onIncomingFileFinished(endpointId: String, payloadId: Long, file: File?, error: String?) {
+            handleIncomingFileFinished(endpointId, file, error)
+        }
+
+        override fun onOutgoingFileProgress(
+            endpointId: String,
+            payloadId: Long,
+            bytesTransferred: Long,
+            totalBytes: Long
+        ) {
+            handleOutgoingFileProgress(endpointId, bytesTransferred, totalBytes)
+        }
+
+        override fun onOutgoingFileFinished(endpointId: String, payloadId: Long, error: String?) {
+            handleOutgoingFileFinished(endpointId, error)
         }
     }
 
@@ -1319,10 +1333,10 @@ class GroupPlaybackManager(
         }
     }
 
-    private fun handleConnectionResult(endpointId: String, statusCode: Int) {
+    private fun handleConnectionResult(endpointId: String, ok: Boolean) {
         val role = _state.value.role
         val name = knownNames[endpointId] ?: "Device"
-        if (statusCode != ConnectionsStatusCodes.STATUS_OK) {
+        if (!ok) {
             pendingAuth.remove(endpointId)
             knownNames.remove(endpointId)
             publishPending()
@@ -1370,10 +1384,7 @@ class GroupPlaybackManager(
                 preparedTransferId = null
                 followerLocalPath = null
                 announcedTrack = null
-                incomingFilePayload = null
-                incomingFilePayloadEndpoint = null
-                incomingFileCompleted = false
-                transferProcessingStarted = false
+                clearIncomingTransfer()
                 controller.runBypassingGate {
                     controller.pausePlayback()
                     controller.resetPlaybackSpeed()
@@ -1458,77 +1469,72 @@ class GroupPlaybackManager(
         }
     }
 
-    private fun handlePayloadReceived(endpointId: String, payload: Payload) {
-        when (payload.type) {
-            Payload.Type.BYTES -> {
-                val bytes = payload.asBytes() ?: return
-                val text = bytes.toString(Charsets.UTF_8)
-                val message = runCatching {
-                    json.decodeFromString<GroupWireMessage>(text)
-                }.getOrNull() ?: return
-                handleMessage(endpointId, message)
-            }
-            Payload.Type.FILE -> {
-                if (_state.value.role == GroupRole.FOLLOWER && endpointId == hostEndpointId) {
-                    incomingFilePayload = payload
-                    incomingFilePayloadEndpoint = endpointId
-                    incomingFileCompleted = false
-                    transferProcessingStarted = false
-                    maybeStartIncomingCopy()
-                }
-            }
-            else -> Unit
-        }
+    private fun handleBytesReceived(endpointId: String, bytes: ByteArray) {
+        val text = bytes.toString(Charsets.UTF_8)
+        val message = runCatching {
+            json.decodeFromString<GroupWireMessage>(text)
+        }.getOrNull() ?: return
+        handleMessage(endpointId, message)
     }
 
-    private fun handlePayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
-        when (_state.value.role) {
-            GroupRole.HOST -> {
-                when (update.status) {
-                    PayloadTransferUpdate.Status.IN_PROGRESS -> {
-                        uploadProgress[endpointId] = update.bytesTransferred to update.totalBytes
-                        publishHostUploadProgress()
-                    }
-                    else -> {
-                        uploadProgress.remove(endpointId)
-                        publishHostUploadProgress()
-                    }
-                }
+    private fun handleIncomingFileProgress(endpointId: String, bytesTransferred: Long, totalBytes: Long) {
+        if (_state.value.role != GroupRole.FOLLOWER) return
+        if (endpointId != hostEndpointId) return
+        if (announcedTrack == null) return
+        incomingFilePayloadEndpoint = endpointId
+        val progress = if (totalBytes > 0L) {
+            (bytesTransferred.toFloat() / totalBytes).coerceIn(0f, 1f)
+        } else 0f
+        _state.update { it.copy(transferProgress = progress) }
+    }
+
+    private fun handleIncomingFileFinished(endpointId: String, file: File?, error: String?) {
+        if (_state.value.role != GroupRole.FOLLOWER || endpointId != hostEndpointId) {
+            file?.let { runCatching { it.delete() } }
+            return
+        }
+        if (file == null || error != null) {
+            clearIncomingTransfer()
+            val failure = error ?: "File transfer failed"
+            announcedTrack?.let { info ->
+                send(endpointId, TrackReadyMessage(info.transferId, ok = false, reason = failure))
             }
-            GroupRole.FOLLOWER -> {
-                if (endpointId != hostEndpointId) return
-                val payload = incomingFilePayload ?: return
-                if (payload.id != update.payloadId) return
-                when (update.status) {
-                    PayloadTransferUpdate.Status.IN_PROGRESS -> {
-                        val progress = if (update.totalBytes > 0L) {
-                            (update.bytesTransferred.toFloat() / update.totalBytes).coerceIn(0f, 1f)
-                        } else 0f
-                        _state.update { it.copy(transferProgress = progress) }
-                    }
-                    PayloadTransferUpdate.Status.SUCCESS -> {
-                        appendDiagnostic("Incoming file transfer complete (${update.totalBytes} bytes)")
-                        incomingFileCompleted = true
-                        _state.update { it.copy(transferProgress = 1f) }
-                        maybeStartIncomingCopy()
-                    }
-                    else -> {
-                        incomingFileCompleted = false
-                        transferProcessingStarted = false
-                        announcedTrack?.let { info ->
-                            send(endpointId, TrackReadyMessage(info.transferId, ok = false, reason = "File transfer failed"))
-                        }
-                        _state.update {
-                            it.copy(
-                                phase = GroupPhase.CONNECTED,
-                                transferProgress = null,
-                                lastError = "File transfer failed."
-                            )
-                        }
-                    }
-                }
+            _state.update {
+                it.copy(
+                    phase = GroupPhase.CONNECTED,
+                    transferProgress = null,
+                    lastError = "Could not receive track: $failure"
+                )
             }
-            GroupRole.NONE -> Unit
+            return
+        }
+        appendDiagnostic("Incoming file transfer complete (${file.length()} bytes)")
+        if (incomingFileTemp != null && incomingFileTemp != file) {
+            runCatching { incomingFileTemp?.delete() }
+        }
+        incomingFileTemp = file
+        incomingFilePayloadEndpoint = endpointId
+        incomingFileCompleted = true
+        transferProcessingStarted = false
+        _state.update { it.copy(transferProgress = 1f) }
+        maybeStartIncomingCopy()
+    }
+
+    private fun handleOutgoingFileProgress(endpointId: String, bytesTransferred: Long, totalBytes: Long) {
+        if (_state.value.role != GroupRole.HOST) return
+        uploadProgress[endpointId] = bytesTransferred to totalBytes
+        publishHostUploadProgress()
+    }
+
+    private fun handleOutgoingFileFinished(endpointId: String, error: String?) {
+        if (_state.value.role != GroupRole.HOST) return
+        uploadProgress.remove(endpointId)
+        publishHostUploadProgress()
+        if (error != null) {
+            val share = activeTrack ?: return
+            if (endpointId in share.awaiting) {
+                onPeerTransferFailed(endpointId, share, error)
+            }
         }
     }
 
@@ -1652,10 +1658,7 @@ class GroupPlaybackManager(
         preparedTransferId = null
         followerLocalPath = null
         announcedTrack = null
-        incomingFilePayload = null
-        incomingFilePayloadEndpoint = null
-        incomingFileCompleted = false
-        transferProcessingStarted = false
+        clearIncomingTransfer()
         peerNames.clear()
         knownNames.clear()
         pendingAuth.clear()

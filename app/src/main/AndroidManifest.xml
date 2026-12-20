@@ -23,6 +23,11 @@
          when the maxSdkVersion=32 declaration drops it from the package). -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- LAN fallback holds a Wi-Fi multicast lock for mDNS discovery -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Android 17+ restricts local-network sockets/mDNS (NsdManager throws
+         SecurityException: Missing local network permission without it). -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission
         android:name="android.permission.BLUETOOTH"
         android:maxSdkVersion="30" />

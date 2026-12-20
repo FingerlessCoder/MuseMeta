@@ -65,8 +65,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.google.android.gms.common.ConnectionResult
-import com.google.android.gms.common.GoogleApiAvailability
 import com.mymusicplayer.data.group.DiscoveredHost
 import com.mymusicplayer.data.group.GroupPermissions
 import com.mymusicplayer.data.group.GroupPhase
@@ -86,10 +84,6 @@ fun GroupPlaybackScreen(
 ) {
     val state by viewModel.state.collectAsState()
     val context = LocalContext.current
-    val playServicesAvailable = remember {
-        GoogleApiAvailability.getInstance()
-            .isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS
-    }
     var pendingAction by remember { mutableStateOf<String?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -108,10 +102,6 @@ fun GroupPlaybackScreen(
     }
 
     fun runWithPermissions(action: String) {
-        if (!playServicesAvailable) {
-            viewModel.reportUnavailable("Group playback needs Google Play Services on this device.")
-            return
-        }
         if (GroupPermissions.hasAll(context)) {
             when (action) {
                 "host" -> viewModel.startHosting()
@@ -159,18 +149,13 @@ fun GroupPlaybackScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            if (!playServicesAvailable) {
-                NoticeCard(
-                    text = "Nearby Connections needs Google Play Services. Group playback is unavailable on this device."
-                )
-            }
             state.lastError?.let { error ->
                 ErrorCard(message = error, onDismiss = { viewModel.clearError() })
             }
             when (state.role) {
                 GroupRole.NONE -> IdleContent(
                     state = state,
-                    canStart = playServicesAvailable,
+                    canStart = true,
                     onHost = { runWithPermissions("host") },
                     onJoin = { runWithPermissions("join") }
                 )
@@ -246,8 +231,9 @@ private fun IdleContent(
 
     NoticeCard(
         text = "This device will be shown as \"${state.localDeviceName}\". " +
-            "Play, pause, resume, seek and stop controls stay in sync, playback starts from a shared " +
-            "countdown, and small timing differences are corrected automatically."
+            "For best results keep both devices on the same Wi-Fi network (or close together with " +
+            "Bluetooth and Wi-Fi on). Play, pause, resume, seek and stop controls stay in sync, " +
+            "playback starts from a shared countdown, and small timing differences are corrected automatically."
     )
 }
 
