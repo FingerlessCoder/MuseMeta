@@ -57,6 +57,7 @@ class GroupPlaybackManager(
         private const val TRANSFER_TIMEOUT_MS = 30_000L
         private const val SEEK_END_GUARD_MS = 2_000L
         private const val PAUSED_SEEK_TOLERANCE_MS = 120L
+        private const val TIGHT_ALIGN_THRESHOLD_MS = 45L
 
         private const val TRANSPORT_UNAVAILABLE_MESSAGE =
             "Group playback is unavailable: neither Nearby Connections nor local Wi-Fi networking could start."
@@ -139,8 +140,10 @@ class GroupPlaybackManager(
     )
 
     private var activeTrack: ActiveTrack? = null
+    private var preparingShare: ActiveTrack? = null
     private var pendingHostCommand: TransportCommandMessage? = null
     private var activeLocalItemPath: String? = null
+    private var tightAlignUntilMs = 0L
     private val uploadProgress = mutableMapOf<String, Pair<Long, Long>>()
 
     // ── Follower transfer state ──
@@ -536,6 +539,7 @@ class GroupPlaybackManager(
             prepareHostQueue = queue
         )
         activeTrack = share
+        preparingShare = null
         activeLocalItemPath = localPath
 
         _state.update {
@@ -651,6 +655,9 @@ class GroupPlaybackManager(
         if (!share.syncStarted) {
             if (share.awaiting.isEmpty()) startInitialPlayback(share)
         } else {
+            // While the host is still preparing this track for the first
+            // broadcast, the upcoming PLAY command will include the new peer.
+            if (preparingShare === share) return
             if (wasReadyEmpty) startSyncBeats()
             syncSinglePeerToCurrentState(endpointId, share)
         }
@@ -659,61 +666,78 @@ class GroupPlaybackManager(
     private fun startInitialPlayback(share: ActiveTrack) {
         if (activeTrack !== share || share.syncStarted) return
         share.syncStarted = true
+        preparingShare = share
         transferTimeoutJob?.cancel()
         transferTimeoutJob = null
 
-        val executeAtHost = System.currentTimeMillis() + LEAD_PLAY_MS
-        share.prepareHostQueue?.let { queue ->
-            controller.runBypassingGate {
-                controller.playFromQueue(
-                    trackPaths = queue.paths,
-                    startIndex = queue.startIndex,
-                    trackIds = queue.trackIds,
-                    titles = queue.titles,
-                    artists = queue.artists,
-                    albumArtPaths = queue.albumArtPaths,
-                    autoPlay = false,
-                    startPositionMs = 0L
-                )
+        scope.launch {
+            share.prepareHostQueue?.let { queue ->
+                controller.runBypassingGate {
+                    controller.playFromQueue(
+                        trackPaths = queue.paths,
+                        startIndex = queue.startIndex,
+                        trackIds = queue.trackIds,
+                        titles = queue.titles,
+                        artists = queue.artists,
+                        albumArtPaths = queue.albumArtPaths,
+                        autoPlay = false,
+                        startPositionMs = 0L
+                    )
+                }
             }
-        }
-        val command = TransportCommandMessage(
-            action = TransportAction.PLAY,
-            positionMs = 0L,
-            executeAtEpochMs = executeAtHost,
-            isPlayingAfter = true,
-            trackToken = share.info.transferId
-        )
-        pendingHostCommand = command
-        share.ready.forEach { send(it, command) }
-        _state.update {
-            it.copy(
-                phase = GroupPhase.COUNTDOWN,
-                currentTrack = share.info,
-                transferProgress = null,
-                readyPeerCount = share.ready.size,
-                scheduledAtLocalMs = executeAtHost,
-                scheduledActionLabel = "Starting on all devices",
-                isPlaying = false
+            // Give the host's decoder time to become ready BEFORE picking the
+            // shared start instant, so both sides start at T without buffering.
+            val hostReady = controller.awaitPlayerReady(5_000L)
+            if (preparingShare === share) preparingShare = null
+            val role = _state.value.role
+            if (role != GroupRole.HOST) return@launch
+            // If every peer dropped while we were preparing, finish locally
+            // instead of leaving the host paused. A newer share replaces us.
+            if (activeTrack !== share && activeTrack != null) return@launch
+            if (!hostReady) appendDiagnostic("Host player was not ready before scheduled start.")
+            val executeAtHost = System.currentTimeMillis() + LEAD_PLAY_MS
+            val command = TransportCommandMessage(
+                action = TransportAction.PLAY,
+                positionMs = 0L,
+                executeAtEpochMs = executeAtHost,
+                isPlayingAfter = true,
+                trackToken = share.info.transferId
             )
-        }
-        scheduleLocalExecution(executeAtHost) {
-            if (pendingHostCommand === command) pendingHostCommand = null
-            if (activeTrack !== share) return@scheduleLocalExecution
-            controller.runBypassingGate { controller.applyTransport(0L, true) }
+            pendingHostCommand = command
+            share.ready.forEach { send(it, command) }
             _state.update {
                 it.copy(
-                    phase = GroupPhase.ACTIVE,
+                    phase = GroupPhase.COUNTDOWN,
                     currentTrack = share.info,
-                    isPlaying = true,
-                    readyPeerCount = share.ready.size,
-                    scheduledAtLocalMs = null,
-                    scheduledActionLabel = null,
                     transferProgress = null,
-                    driftMs = 0L
+                    readyPeerCount = share.ready.size,
+                    scheduledAtLocalMs = executeAtHost,
+                    scheduledActionLabel = "Starting on all devices",
+                    isPlaying = false
                 )
             }
-            startSyncBeats()
+            scheduleLocalExecution(executeAtHost) {
+                if (pendingHostCommand === command) pendingHostCommand = null
+                controller.runBypassingGate { controller.applyTransport(0L, true) }
+                val hasPeers = peerNames.isNotEmpty()
+                if (!hasPeers) {
+                    activeTrack = null
+                    activeLocalItemPath = null
+                }
+                _state.update {
+                    it.copy(
+                        phase = if (hasPeers) GroupPhase.ACTIVE else GroupPhase.CONNECTED,
+                        currentTrack = if (hasPeers) share.info else null,
+                        isPlaying = true,
+                        readyPeerCount = if (hasPeers) share.ready.size else 0,
+                        scheduledAtLocalMs = null,
+                        scheduledActionLabel = null,
+                        transferProgress = null,
+                        driftMs = 0L
+                    )
+                }
+                if (hasPeers) startSyncBeats()
+            }
         }
     }
 
@@ -860,8 +884,10 @@ class GroupPlaybackManager(
                 }
                 controller.resetPlaybackSpeed()
             }
-            if (action == TransportAction.STOP) {
+            val hasPeers = peerNames.isNotEmpty()
+            if (action == TransportAction.STOP || !hasPeers) {
                 activeTrack = null
+                activeLocalItemPath = null
                 stopSyncBeats()
             }
             _state.update {
@@ -869,9 +895,9 @@ class GroupPlaybackManager(
                     scheduledAtLocalMs = null,
                     scheduledActionLabel = null,
                     isPlaying = action != TransportAction.STOP && playingAfter,
-                    phase = if (action == TransportAction.STOP || !playingAfter) GroupPhase.CONNECTED else GroupPhase.ACTIVE,
+                    phase = if (action == TransportAction.STOP || !playingAfter || !hasPeers) GroupPhase.CONNECTED else GroupPhase.ACTIVE,
                     driftMs = 0L,
-                    currentTrack = if (action == TransportAction.STOP) null else it.currentTrack
+                    currentTrack = if (action == TransportAction.STOP || !hasPeers) null else it.currentTrack
                 )
             }
         }
@@ -970,6 +996,7 @@ class GroupPlaybackManager(
         controller.runBypassingGate { controller.resetPlaybackSpeed() }
         val stopped = message.action == TransportAction.STOP
         val playingAfter = !stopped && message.isPlayingAfter
+        tightAlignUntilMs = if (playingAfter) System.currentTimeMillis() + 3_000L else 0L
         if (stopped) {
             preparedTransferId = null
             followerLocalPath = null
@@ -1008,6 +1035,7 @@ class GroupPlaybackManager(
             transportJob = null
             preparedTransferId = null
             followerLocalPath = null
+            tightAlignUntilMs = 0L
             clearIncomingTransfer()
         }
         announcedTrack = info
@@ -1065,12 +1093,23 @@ class GroupPlaybackManager(
             if (result.isSuccess) {
                 if (host == null || announcedTrack?.transferId != info.transferId) return@launch
                 followerLocalPath = result.getOrThrow().absolutePath
+                // Prepare the decoder BEFORE telling the host we are ready, so
+                // the host only schedules the shared start instant once both
+                // sides can actually begin playing without buffering delay.
+                ensureFollowerPrepared()
+                val playerReady = controller.awaitPlayerReady(6_000L)
+                appendDiagnostic("Follower prepared '${info.title}': playerReady=$playerReady")
+                if (hostEndpointId != host || announcedTrack?.transferId != info.transferId) return@launch
                 send(host, TrackReadyMessage(info.transferId, ok = true))
                 _state.update {
                     it.copy(
                         phase = GroupPhase.CONNECTED,
                         transferProgress = null,
-                        statusMessage = "Track received, waiting for the host to start…",
+                        statusMessage = if (playerReady) {
+                            "Track ready, waiting for the host to start…"
+                        } else {
+                            "Track saved, but the player is still buffering…"
+                        },
                         isPlaying = false
                     )
                 }
@@ -1112,10 +1151,19 @@ class GroupPlaybackManager(
         if (message.isPlaying) {
             if (!localPlaying) {
                 controller.runBypassingGate { controller.applyTransport(expected, true) }
+                tightAlignUntilMs = now + 3_000L
                 _state.update { it.copy(isPlaying = true, phase = GroupPhase.ACTIVE, driftMs = 0L) }
                 return
             }
             val error = localPosition - expected
+            // Right after a scheduled start the two devices can differ by a
+            // small device-dependent amount (~100-200 ms). Snap immediately
+            // instead of waiting for the slow micro-speed convergence.
+            if (now < tightAlignUntilMs && abs(error) >= TIGHT_ALIGN_THRESHOLD_MS) {
+                controller.runBypassingGate { controller.applyTransport(expected, true) }
+                _state.update { it.copy(driftMs = 0L, isPlaying = true, phase = GroupPhase.ACTIVE) }
+                return
+            }
             val decision = GroupSyncMath.decideDrift(error, playing = true)
             when (decision.kind) {
                 DriftActionKind.HARD_SEEK -> {
@@ -1154,6 +1202,12 @@ class GroupPlaybackManager(
     private fun startSyncBeats() {
         syncBeatJob?.cancel()
         syncBeatJob = scope.launch {
+            // Quick startup burst catches any initial start offset within a
+            // few hundred ms, then settles into the regular 1 s beat.
+            delay(250)
+            sendSyncBeat()
+            delay(300)
+            sendSyncBeat()
             while (isActive) {
                 sendSyncBeat()
                 delay(SYNC_BEAT_INTERVAL_MS)
@@ -1364,12 +1418,28 @@ class GroupPlaybackManager(
                 updatePeersState()
                 _state.update { it.copy(statusMessage = "$name joined the session.") }
                 val share = activeTrack
-                if (share != null && endpointId !in share.ready) {
-                    share.awaiting.add(endpointId)
-                    if (!share.syncStarted) {
-                        _state.update { it.copy(phase = GroupPhase.TRANSFERRING) }
+                if (share != null) {
+                    if (endpointId !in share.ready) {
+                        share.awaiting.add(endpointId)
+                        if (!share.syncStarted) {
+                            _state.update { it.copy(phase = GroupPhase.TRANSFERRING) }
+                        }
+                        announceAndSendFile(endpointId, share)
                     }
-                    announceAndSendFile(endpointId, share)
+                } else {
+                    // No active share (e.g. the last peer left and the host
+                    // changed track locally). Share whatever is loaded NOW so a
+                    // reconnecting device never receives a stale track.
+                    val item = controller.getCurrentQueueItem()
+                    if (item != null) {
+                        hostBeginShare(
+                            localPath = item.filePath,
+                            title = item.title,
+                            artist = item.artist,
+                            durationMs = controller.getDuration(),
+                            queue = null
+                        )
+                    }
                 }
             }
             GroupRole.FOLLOWER -> {
@@ -1384,6 +1454,7 @@ class GroupPlaybackManager(
                 preparedTransferId = null
                 followerLocalPath = null
                 announcedTrack = null
+                tightAlignUntilMs = 0L
                 clearIncomingTransfer()
                 controller.runBypassingGate {
                     controller.pausePlayback()
@@ -1466,6 +1537,45 @@ class GroupPlaybackManager(
         }
         if (removedName != null) {
             _state.update { it.copy(statusMessage = "$removedName left the session.") }
+        }
+        if (peerNames.isEmpty()) {
+            // Drop the old share so reconnecting devices receive the track the
+            // host is actually on when they come back. Any already-scheduled
+            // local transport action is still allowed to complete.
+            val scheduledPending = _state.value.scheduledAtLocalMs != null
+            transferTimeoutJob?.cancel()
+            transferTimeoutJob = null
+            uploadProgress.clear()
+            preparingShare = null
+            pendingHostCommand = null
+            stopSyncBeats()
+            activeTrack = null
+            activeLocalItemPath = null
+            if (!scheduledPending) {
+                transportJob?.cancel()
+                transportJob = null
+                _state.update {
+                    it.copy(
+                        phase = GroupPhase.CONNECTED,
+                        currentTrack = null,
+                        transferProgress = null,
+                        readyPeerCount = 0,
+                        scheduledAtLocalMs = null,
+                        scheduledActionLabel = null,
+                        driftMs = 0L,
+                        isPlaying = controller.playbackState.value.isPlaying
+                    )
+                }
+            } else {
+                _state.update {
+                    it.copy(
+                        currentTrack = null,
+                        transferProgress = null,
+                        readyPeerCount = 0,
+                        isPlaying = false
+                    )
+                }
+            }
         }
     }
 
@@ -1654,7 +1764,9 @@ class GroupPlaybackManager(
         pendingHostCommand = null
         uploadProgress.clear()
         activeTrack = null
+        preparingShare = null
         activeLocalItemPath = null
+        tightAlignUntilMs = 0L
         preparedTransferId = null
         followerLocalPath = null
         announcedTrack = null

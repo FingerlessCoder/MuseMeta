@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
+import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
@@ -16,6 +17,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import java.io.File
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -94,6 +96,14 @@ class MusicPlayerController(
 
         /** Fallback tail margin for tracks shorter than [SEEK_END_GUARD_MS]. */
         private const val TAIL_EPSILON_MS = 100L
+
+        /**
+         * If a synchronised transport target is already this close to the
+         * current player position, skip seekTo(). Seeking an already-prepared
+         * paused player flushes the audio pipeline and adds a device-dependent
+         * start delay, which shows up as latency at the shared start instant.
+         */
+        private const val TRANSPORT_SEEK_TOLERANCE_MS = 40L
     }
 
     private var exoPlayer: ExoPlayer? = null
@@ -276,6 +286,7 @@ class MusicPlayerController(
         )
     }
 
+    @OptIn(UnstableApi::class)
     fun playFromQueue(
         trackPaths: List<String>,
         startIndex: Int,
@@ -298,6 +309,17 @@ class MusicPlayerController(
             )
         ) return
 
+        // A receiving group device may never have played local music before, so
+        // MusicService hasn't initialized ExoPlayer yet. startForegroundService()
+        // is asynchronous; without this the player would still be null right
+        // after it returns, dropping the queue and leaving the receiver silent
+        // with no mini player. initialize() is idempotent, so MusicService's
+        // own call is a no-op.
+        if (exoPlayer == null) {
+            runCatching { initialize() }.onFailure {
+                Log.e(TAG, "Failed to initialize player before playFromQueue", it)
+            }
+        }
         val player = exoPlayer ?: return
 
         // Start the foreground service FIRST so MusicService.onCreate() creates the
@@ -556,10 +578,38 @@ class MusicPlayerController(
         if (player.mediaItemCount == 0) return
         val clamped = clampSeekPosition(player, positionMs)
         val target = clamped ?: positionMs.coerceAtLeast(0L)
-        player.playbackParameters = PlaybackParameters(1.0f)
-        player.seekTo(target)
+        if (player.playbackParameters.speed != 1.0f) {
+            player.playbackParameters = PlaybackParameters(1.0f)
+        }
+        if (abs(player.currentPosition - target) > TRANSPORT_SEEK_TOLERANCE_MS) {
+            player.seekTo(target)
+        }
         if (shouldPlay) player.play() else player.pause()
         updateState()
+    }
+
+    /**
+     * Waits until the player has a prepared item ready to start immediately.
+     * Used by group playback so followers only report "ready" after ExoPlayer
+     * has finished preparing/decoding the received file.
+     */
+    suspend fun awaitPlayerReady(timeoutMs: Long = 5_000L): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val player = exoPlayer
+            if (player != null) {
+                when (player.playbackState) {
+                    Player.STATE_READY, Player.STATE_ENDED -> return true
+                    Player.STATE_IDLE -> if (player.playerError != null) return false
+                }
+            } else {
+                return false
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                return exoPlayer?.playbackState == Player.STATE_READY
+            }
+            delay(40L)
+        }
     }
 
     /** Temporarily nudges playback speed for drift correction (pitch preserved). */
