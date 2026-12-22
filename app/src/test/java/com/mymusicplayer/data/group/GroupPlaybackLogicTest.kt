@@ -153,6 +153,47 @@ class GroupPlaybackLogicTest {
     }
 
     @Test
+    fun `track announce carries album and art flag`() {
+        val message = TrackAnnounceMessage(
+            transferId = "abc-123",
+            title = "Song",
+            artist = "Artist",
+            durationMs = 245_000L,
+            fileName = "song.flac",
+            fileSize = 35_000_000L,
+            album = "Album",
+            hasArt = true
+        )
+        val decoded = roundTrip<TrackAnnounceMessage>(message)
+        assertEquals(message, decoded)
+        assertEquals("Album", decoded.album)
+        assertTrue(decoded.hasArt)
+    }
+
+    @Test
+    fun `track art chunk round trips within payload limit`() {
+        val message = TrackArtChunkMessage(
+            transferId = "abc-123",
+            chunkIndex = 0,
+            totalChunks = 1,
+            data = "A".repeat(16_000)
+        )
+        assertEquals(message, roundTrip<TrackArtChunkMessage>(message))
+    }
+
+    @Test
+    fun `playback mode message round trips`() {
+        val message = PlaybackModeMessage(mode = "SINGLE")
+        assertEquals(message, roundTrip<PlaybackModeMessage>(message))
+    }
+
+    @Test
+    fun `cycle playback mode control request round trips`() {
+        val message = ControlRequestMessage(action = ControlAction.CYCLE_PLAYBACK_MODE)
+        assertEquals(message, roundTrip<ControlRequestMessage>(message))
+    }
+
+    @Test
     fun `track ready round trips`() {
         val ok = TrackReadyMessage("abc-123", ok = true)
         assertEquals(ok, roundTrip<TrackReadyMessage>(ok))

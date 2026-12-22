@@ -2,9 +2,11 @@ package com.mymusicplayer.data.group
 
 import android.content.Context
 import android.os.Build
+import android.util.Base64
 import android.util.Log
 import com.mymusicplayer.data.audio.MusicPlayerController
 import com.mymusicplayer.data.audio.PlaybackCommand
+import com.mymusicplayer.data.audio.PlaybackMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,6 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -58,6 +61,20 @@ class GroupPlaybackManager(
         private const val SEEK_END_GUARD_MS = 2_000L
         private const val PAUSED_SEEK_TOLERANCE_MS = 120L
         private const val TIGHT_ALIGN_THRESHOLD_MS = 45L
+
+        /**
+         * Synchronisation notes: the host waits until both its own player and
+         * every follower have reported READY before choosing the shared start
+         * instant, and [MusicPlayerController.applyTransport] skips redundant
+         * seeks when the player is already at the target position. Followers
+         * also hard-align during the first few seconds after a scheduled start.
+         * Even so, different devices can have slightly different audio output
+         * pipeline latency (roughly tens to ~200 ms); that residual offset is
+         * device-dependent and cannot be removed purely in app code. It is
+         * corrected by the startup sync burst and is an accepted minor limitation.
+         */
+        private const val ART_CHUNK_SIZE = 12_000
+        private const val ART_WAIT_TIMEOUT_MS = 2_500L
 
         private const val TRANSPORT_UNAVAILABLE_MESSAGE =
             "Group playback is unavailable: neither Nearby Connections nor local Wi-Fi networking could start."
@@ -126,7 +143,8 @@ class GroupPlaybackManager(
         val trackIds: List<Long>?,
         val titles: List<String?>?,
         val artists: List<String?>?,
-        val albumArtPaths: List<String?>?
+        val albumArtPaths: List<String?>?,
+        val albums: List<String?>? = null
     )
 
     private data class ActiveTrack(
@@ -136,7 +154,8 @@ class GroupPlaybackManager(
         val awaiting: MutableSet<String>,
         val ready: MutableSet<String> = mutableSetOf(),
         var syncStarted: Boolean = false,
-        val prepareHostQueue: ShareQueue? = null
+        val prepareHostQueue: ShareQueue? = null,
+        val artBytes: ByteArray? = null
     )
 
     private var activeTrack: ActiveTrack? = null
@@ -154,6 +173,12 @@ class GroupPlaybackManager(
     private var incomingFilePayloadEndpoint: String? = null
     private var incomingFileCompleted = false
     private var transferProcessingStarted = false
+
+    // ── Follower album art state ──
+    private var followerArtPath: String? = null
+    private val incomingArtChunks = mutableMapOf<Int, ByteArray>()
+    private var incomingArtTotalChunks = 0
+    private var incomingArtCompleted = false
 
     // ── Public API ──────────────────────────────────────────────────────────
 
@@ -429,8 +454,11 @@ class GroupPlaybackManager(
                         trackIds = command.trackIds,
                         titles = command.titles,
                         artists = command.artists,
-                        albumArtPaths = command.albumArtPaths
-                    )
+                        albumArtPaths = command.albumArtPaths,
+                        albums = command.albums
+                    ),
+                    album = command.albums?.getOrNull(startIndex),
+                    albumArtPath = command.albumArtPaths?.getOrNull(startIndex)
                 )
             }
             PlaybackCommand.TogglePlayPause -> {
@@ -440,6 +468,10 @@ class GroupPlaybackManager(
             PlaybackCommand.SkipNext -> hostSkip(next = true)
             PlaybackCommand.SkipPrevious -> hostSkip(next = false)
             is PlaybackCommand.JumpToQueueIndex -> hostJump(command.index)
+            PlaybackCommand.CyclePlaybackMode -> {
+                controller.runBypassingGate { controller.cyclePlaybackModeLocally() }
+                broadcastPlaybackMode()
+            }
             PlaybackCommand.ClearQueue -> hostStop()
         }
         return true
@@ -456,6 +488,8 @@ class GroupPlaybackManager(
                 send(host, ControlRequestMessage(ControlAction.SKIP_NEXT))
             PlaybackCommand.SkipPrevious ->
                 send(host, ControlRequestMessage(ControlAction.SKIP_PREVIOUS))
+            PlaybackCommand.CyclePlaybackMode ->
+                send(host, ControlRequestMessage(ControlAction.CYCLE_PLAYBACK_MODE))
             PlaybackCommand.ClearQueue ->
                 send(host, ControlRequestMessage(ControlAction.STOP))
             is PlaybackCommand.PlayQueue -> _state.update {
@@ -466,6 +500,11 @@ class GroupPlaybackManager(
             }
         }
         return true
+    }
+
+    private fun broadcastPlaybackMode() {
+        val message = PlaybackModeMessage(controller.getCurrentPlaybackMode().name)
+        peerNames.keys.forEach { endpointId -> send(endpointId, message) }
     }
 
     // ── Host sharing + transport scheduling ─────────────────────────────────
@@ -481,7 +520,9 @@ class GroupPlaybackManager(
             title = item.title,
             artist = item.artist,
             durationMs = 0L,
-            queue = null
+            queue = null,
+            album = item.album,
+            albumArtPath = item.albumArtPath
         )
     }
 
@@ -490,7 +531,9 @@ class GroupPlaybackManager(
         title: String?,
         artist: String?,
         durationMs: Long,
-        queue: ShareQueue?
+        queue: ShareQueue?,
+        album: String? = null,
+        albumArtPath: String? = null
     ) {
         val file = File(localPath)
         if (!file.exists() || file.length() <= 0L) {
@@ -522,13 +565,23 @@ class GroupPlaybackManager(
         controller.runBypassingGate { controller.pausePlayback() }
 
         val transferId = UUID.randomUUID().toString()
+        val artBytes = albumArtPath
+            ?.takeIf { it.isNotBlank() }
+            ?.let { path ->
+                runCatching {
+                    File(path.removePrefix("file://")).readBytes()
+                        .takeIf { it.isNotEmpty() && it.size <= 1_000_000 }
+                }.getOrNull()
+            }
         val info = GroupTrackInfo(
             transferId = transferId,
             title = title?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension,
             artist = artist?.takeIf { it.isNotBlank() } ?: "Unknown artist",
             durationMs = durationMs.coerceAtLeast(0L),
             fileName = file.name,
-            fileSize = file.length()
+            fileSize = file.length(),
+            album = album?.takeIf { it.isNotBlank() },
+            hasArt = artBytes != null
         )
         val endpoints = peerNames.keys.toSet()
         val share = ActiveTrack(
@@ -536,11 +589,31 @@ class GroupPlaybackManager(
             file = file,
             localPath = localPath,
             awaiting = endpoints.toMutableSet(),
-            prepareHostQueue = queue
+            prepareHostQueue = queue,
+            artBytes = artBytes
         )
         activeTrack = share
         preparingShare = null
         activeLocalItemPath = localPath
+
+        if (queue != null) {
+            // Load the host's queue immediately so the sender's player/mini player
+            // updates as soon as the track is selected instead of waiting for the
+            // transfer and countdown. Playback still starts at the shared instant.
+            controller.runBypassingGate {
+                controller.playFromQueue(
+                    trackPaths = queue.paths,
+                    startIndex = queue.startIndex,
+                    trackIds = queue.trackIds,
+                    titles = queue.titles,
+                    artists = queue.artists,
+                    albumArtPaths = queue.albumArtPaths,
+                    albums = queue.albums,
+                    autoPlay = false,
+                    startPositionMs = 0L
+                )
+            }
+        }
 
         _state.update {
             it.copy(
@@ -600,9 +673,30 @@ class GroupPlaybackManager(
                 artist = share.info.artist,
                 durationMs = share.info.durationMs,
                 fileName = share.info.fileName,
-                fileSize = share.info.fileSize
+                fileSize = share.info.fileSize,
+                album = share.info.album,
+                hasArt = share.artBytes != null
             )
         )
+        send(endpointId, PlaybackModeMessage(controller.getCurrentPlaybackMode().name))
+        val art = share.artBytes
+        if (art != null && art.isNotEmpty()) {
+            val totalChunks = (art.size + ART_CHUNK_SIZE - 1) / ART_CHUNK_SIZE
+            for (index in 0 until totalChunks) {
+                val start = index * ART_CHUNK_SIZE
+                val end = minOf(start + ART_CHUNK_SIZE, art.size)
+                val encoded = Base64.encodeToString(art.copyOfRange(start, end), Base64.NO_WRAP)
+                send(
+                    endpointId,
+                    TrackArtChunkMessage(
+                        transferId = share.info.transferId,
+                        chunkIndex = index,
+                        totalChunks = totalChunks,
+                        data = encoded
+                    )
+                )
+            }
+        }
         val task = transport.sendFile(endpointId, share.file)
         task.addOnFailureListener { error ->
             scope.launch { onPeerTransferFailed(endpointId, share, error.message ?: "Could not send file") }
@@ -671,22 +765,10 @@ class GroupPlaybackManager(
         transferTimeoutJob = null
 
         scope.launch {
-            share.prepareHostQueue?.let { queue ->
-                controller.runBypassingGate {
-                    controller.playFromQueue(
-                        trackPaths = queue.paths,
-                        startIndex = queue.startIndex,
-                        trackIds = queue.trackIds,
-                        titles = queue.titles,
-                        artists = queue.artists,
-                        albumArtPaths = queue.albumArtPaths,
-                        autoPlay = false,
-                        startPositionMs = 0L
-                    )
-                }
-            }
-            // Give the host's decoder time to become ready BEFORE picking the
-            // shared start instant, so both sides start at T without buffering.
+            // The host queue is already loaded (autoPlay=false) in hostBeginShare
+            // so the sender UI updates immediately. Just wait for decoder readiness
+            // BEFORE picking the shared start instant, so both sides start without
+            // buffering once the countdown expires.
             val hostReady = controller.awaitPlayerReady(5_000L)
             if (preparingShare === share) preparingShare = null
             val role = _state.value.role
@@ -779,7 +861,15 @@ class GroupPlaybackManager(
     }
 
     private fun hostResume() {
-        val share = activeTrack ?: return
+        val share = activeTrack
+        if (share == null) {
+            // No active shared track: resume the host's local queue directly.
+            controller.runBypassingGate {
+                controller.applyTransport(controller.getCurrentPosition(), true)
+            }
+            _state.update { it.copy(isPlaying = controller.playbackState.value.isPlaying) }
+            return
+        }
         if (!share.syncStarted) return
         if (controller.playbackState.value.isPlaying) return
         hostSchedule(
@@ -973,7 +1063,8 @@ class GroupPlaybackManager(
                 trackIds = listOf(syntheticId),
                 titles = listOf(info.title),
                 artists = listOf(info.artist),
-                albumArtPaths = listOf(null),
+                albumArtPaths = listOf(followerArtPath),
+                albums = listOf(info.album),
                 autoPlay = false,
                 startPositionMs = 0L
             )
@@ -1024,7 +1115,9 @@ class GroupPlaybackManager(
         if (stopped) {
             preparedTransferId = null
             followerLocalPath = null
+            followerArtPath = null
             announcedTrack = null
+            clearIncomingArt()
         }
         _state.update {
             it.copy(
@@ -1046,12 +1139,15 @@ class GroupPlaybackManager(
             artist = message.artist,
             durationMs = message.durationMs,
             fileName = message.fileName,
-            fileSize = message.fileSize
+            fileSize = message.fileSize,
+            album = message.album,
+            hasArt = message.hasArt
         )
         val previous = announcedTrack
         Log.d(
             TAG,
-            "[follower] announce transfer=${info.transferId} title='${info.title}' prev=${previous?.transferId}"
+            "[follower] announce transfer=${info.transferId} title='${info.title}' " +
+                "album='${info.album}' hasArt=${message.hasArt} prev=${previous?.transferId}"
         )
         if (previous != null && previous.transferId != info.transferId) {
             // Host moved to another track: silence the old local copy until the new one is scheduled.
@@ -1063,8 +1159,14 @@ class GroupPlaybackManager(
             transportJob = null
             preparedTransferId = null
             followerLocalPath = null
+            followerArtPath = null
             tightAlignUntilMs = 0L
             clearIncomingTransfer()
+            clearIncomingArt()
+        }
+        if (previous == null || previous.transferId != info.transferId) {
+            followerArtPath = null
+            clearIncomingArt()
         }
         announcedTrack = info
         _state.update {
@@ -1087,6 +1189,53 @@ class GroupPlaybackManager(
         incomingFilePayloadEndpoint = null
         incomingFileCompleted = false
         transferProcessingStarted = false
+    }
+
+    private fun clearIncomingArt() {
+        incomingArtChunks.clear()
+        incomingArtTotalChunks = 0
+        incomingArtCompleted = false
+    }
+
+    private fun onTrackArtChunk(endpointId: String, message: TrackArtChunkMessage) {
+        if (_state.value.role != GroupRole.FOLLOWER || endpointId != hostEndpointId) return
+        val info = announcedTrack ?: return
+        if (message.transferId != info.transferId) return
+        if (message.totalChunks <= 0 || message.chunkIndex !in 0 until message.totalChunks) return
+        if (incomingArtTotalChunks != 0 && incomingArtTotalChunks != message.totalChunks) return
+        val bytes = runCatching { Base64.decode(message.data, Base64.DEFAULT) }.getOrNull() ?: return
+        incomingArtTotalChunks = message.totalChunks
+        incomingArtChunks[message.chunkIndex] = bytes
+        if (incomingArtChunks.size < incomingArtTotalChunks) return
+        val assembled = ByteArrayOutputStream()
+        for (index in 0 until incomingArtTotalChunks) {
+            val chunk = incomingArtChunks[index] ?: return
+            assembled.write(chunk)
+        }
+        val artBytes = assembled.toByteArray()
+        if (artBytes.isEmpty()) {
+            incomingArtCompleted = true
+            return
+        }
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    val directory = File(appContext.filesDir, "group_playback").apply { mkdirs() }
+                    val outFile = File(directory, "art_${sanitizeTransferId(info.transferId)}.jpg")
+                    outFile.writeBytes(artBytes)
+                    outFile.absolutePath
+                }.getOrNull()
+            }
+            if (hostEndpointId != endpointId || announcedTrack?.transferId != info.transferId) return@launch
+            if (saved != null) {
+                followerArtPath = saved
+                incomingArtCompleted = true
+                Log.d(TAG, "[follower] art saved transfer=${info.transferId} bytes=${artBytes.size}")
+            } else {
+                incomingArtCompleted = true
+                Log.w(TAG, "[follower] failed to save art transfer=${info.transferId}")
+            }
+        }
     }
 
     private fun maybeStartIncomingCopy() {
@@ -1121,6 +1270,16 @@ class GroupPlaybackManager(
             if (result.isSuccess) {
                 if (host == null || announcedTrack?.transferId != info.transferId) return@launch
                 followerLocalPath = result.getOrThrow().absolutePath
+                // Album art is sent as small chunks right before the file; give
+                // it a short window to finish saving so the cover is ready when
+                // the receiver shows the track, without blocking forever.
+                if (info.hasArt && !incomingArtCompleted) {
+                    val deadline = System.currentTimeMillis() + ART_WAIT_TIMEOUT_MS
+                    while (!incomingArtCompleted && System.currentTimeMillis() < deadline) {
+                        delay(50L)
+                    }
+                    if (hostEndpointId != host || announcedTrack?.transferId != info.transferId) return@launch
+                }
                 // Prepare the decoder BEFORE telling the host we are ready, so
                 // the host only schedules the shared start instant once both
                 // sides can actually begin playing without buffering delay.
@@ -1451,6 +1610,7 @@ class GroupPlaybackManager(
                 publishPending()
                 updatePeersState()
                 _state.update { it.copy(statusMessage = "$name joined the session.") }
+                send(endpointId, PlaybackModeMessage(controller.getCurrentPlaybackMode().name))
                 val share = activeTrack
                 if (share != null) {
                     if (endpointId !in share.ready) {
@@ -1471,7 +1631,9 @@ class GroupPlaybackManager(
                             title = item.title,
                             artist = item.artist,
                             durationMs = controller.getDuration(),
-                            queue = null
+                            queue = null,
+                            album = item.album,
+                            albumArtPath = item.albumArtPath
                         )
                     }
                 }
@@ -1487,9 +1649,11 @@ class GroupPlaybackManager(
                 transferTimeoutJob = null
                 preparedTransferId = null
                 followerLocalPath = null
+                followerArtPath = null
                 announcedTrack = null
                 tightAlignUntilMs = 0L
                 clearIncomingTransfer()
+                clearIncomingArt()
                 controller.runBypassingGate {
                     controller.pausePlayback()
                     controller.resetPlaybackSpeed()
@@ -1719,6 +1883,13 @@ class GroupPlaybackManager(
                     onTrackAnnounce(message)
                 }
             }
+            is TrackArtChunkMessage -> onTrackArtChunk(endpointId, message)
+            is PlaybackModeMessage -> {
+                if (_state.value.role == GroupRole.FOLLOWER && endpointId == hostEndpointId) {
+                    val mode = PlaybackMode.entries.firstOrNull { it.name == message.mode } ?: return
+                    controller.runBypassingGate { controller.applyPlaybackMode(mode) }
+                }
+            }
             is TrackReadyMessage -> {
                 if (_state.value.role == GroupRole.HOST) onTrackReady(endpointId, message)
             }
@@ -1752,6 +1923,10 @@ class GroupPlaybackManager(
             ControlAction.STOP -> if (share != null) hostStop()
             ControlAction.SKIP_NEXT -> if (ready) hostSkip(next = true)
             ControlAction.SKIP_PREVIOUS -> if (ready) hostSkip(next = false)
+            ControlAction.CYCLE_PLAYBACK_MODE -> {
+                controller.runBypassingGate { controller.cyclePlaybackModeLocally() }
+                broadcastPlaybackMode()
+            }
         }
     }
 
@@ -1803,8 +1978,10 @@ class GroupPlaybackManager(
         tightAlignUntilMs = 0L
         preparedTransferId = null
         followerLocalPath = null
+        followerArtPath = null
         announcedTrack = null
         clearIncomingTransfer()
+        clearIncomingArt()
         peerNames.clear()
         knownNames.clear()
         pendingAuth.clear()

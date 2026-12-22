@@ -409,14 +409,16 @@ fun PlaylistDetailScreen(
                                             trackIds = allTracks.map { it.id },
                                             titles = allTracks.map { it.title },
                                             artists = allTracks.map { it.artists.joinToString(" · ") { artist -> artist.name } },
-                                            albumArtPaths = allTracks.map { it.album?.artPath }
+                                            albumArtPaths = allTracks.map { it.album?.artPath },
+                                            albums = allTracks.map { it.album?.title }
                                         )
                                     } else {
                                         playerController.play(
                                             track.filePath, track.id,
                                             title = track.title,
                                             artist = track.artists.joinToString(" · ") { it.name },
-                                            albumArtPath = track.album?.artPath
+                                            albumArtPath = track.album?.artPath,
+                                            album = track.album?.title
                                         )
                                     }
                                     onNavigateToPlayer()

@@ -93,7 +93,8 @@ fun RecentlyPlayedScreen(
                                 track.filePath, track.id,
                                 title = track.title,
                                 artist = track.artists.joinToString(" · ") { it.name },
-                                albumArtPath = track.album?.artPath
+                                albumArtPath = track.album?.artPath,
+                                album = track.album?.title
                             )
                             onNavigateToPlayer()
                         }

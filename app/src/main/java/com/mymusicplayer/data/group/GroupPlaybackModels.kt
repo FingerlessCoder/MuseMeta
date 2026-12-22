@@ -39,7 +39,25 @@ data class TrackAnnounceMessage(
     val artist: String,
     val durationMs: Long,
     val fileName: String,
-    val fileSize: Long
+    val fileSize: Long,
+    val album: String? = null,
+    val hasArt: Boolean = false
+) : GroupWireMessage
+
+@Serializable
+@SerialName("track_art_chunk")
+data class TrackArtChunkMessage(
+    val transferId: String,
+    val chunkIndex: Int,
+    val totalChunks: Int,
+    /** Base64-encoded JPEG bytes for this chunk. */
+    val data: String
+) : GroupWireMessage
+
+@Serializable
+@SerialName("playback_mode")
+data class PlaybackModeMessage(
+    val mode: String
 ) : GroupWireMessage
 
 @Serializable
@@ -65,7 +83,7 @@ data class TransportCommandMessage(
 ) : GroupWireMessage
 
 @Serializable
-enum class ControlAction { TOGGLE, PAUSE, RESUME, SEEK, STOP, SKIP_NEXT, SKIP_PREVIOUS }
+enum class ControlAction { TOGGLE, PAUSE, RESUME, SEEK, STOP, SKIP_NEXT, SKIP_PREVIOUS, CYCLE_PLAYBACK_MODE }
 
 @Serializable
 @SerialName("control_request")
@@ -224,7 +242,9 @@ data class GroupTrackInfo(
     val artist: String,
     val durationMs: Long,
     val fileName: String,
-    val fileSize: Long
+    val fileSize: Long,
+    val album: String? = null,
+    val hasArt: Boolean = false
 )
 
 data class GroupPlaybackState(

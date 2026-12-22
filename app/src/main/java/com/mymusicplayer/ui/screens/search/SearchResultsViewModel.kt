@@ -174,14 +174,16 @@ class SearchResultsViewModel(
                 trackIds = queue.map { it.id },
                 titles = queue.map { it.title },
                 artists = queue.map { it.artists.joinToString(" · ") { artist -> artist.name } },
-                albumArtPaths = queue.map { it.album?.artPath }
+                albumArtPaths = queue.map { it.album?.artPath },
+                albums = queue.map { it.album?.title }
             )
         } else {
             musicPlayerController.play(
                 track.filePath, track.id,
                 title = track.title,
                 artist = track.artists.joinToString(" · ") { it.name },
-                albumArtPath = track.album?.artPath
+                albumArtPath = track.album?.artPath,
+                album = track.album?.title
             )
         }
     }

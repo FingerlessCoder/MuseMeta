@@ -92,14 +92,16 @@ fun FavoritesScreen(
                                     trackIds = favorites.map { it.id },
                                     titles = favorites.map { it.title },
                                     artists = favorites.map { it.artists.joinToString(" · ") { artist -> artist.name } },
-                                    albumArtPaths = favorites.map { it.album?.artPath }
+                                    albumArtPaths = favorites.map { it.album?.artPath },
+                                    albums = favorites.map { it.album?.title }
                                 )
                             } else {
                                 playerController.play(
                                     track.filePath, track.id,
                                     title = track.title,
                                     artist = track.artists.joinToString(" · ") { it.name },
-                                    albumArtPath = track.album?.artPath
+                                    albumArtPath = track.album?.artPath,
+                                    album = track.album?.title
                                 )
                             }
                             onNavigateToPlayer()

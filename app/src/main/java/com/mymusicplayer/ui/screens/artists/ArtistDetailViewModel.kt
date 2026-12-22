@@ -151,7 +151,8 @@ class ArtistDetailViewModel(
                 trackIds = tracks.map { it.id },
                 titles = tracks.map { it.title },
                 artists = tracks.map { it.artists.joinToString(" · ") { artist -> artist.name } },
-                albumArtPaths = tracks.map { it.album?.artPath }
+                albumArtPaths = tracks.map { it.album?.artPath },
+                albums = tracks.map { it.album?.title }
             )
         }
     }
@@ -167,7 +168,8 @@ class ArtistDetailViewModel(
                     trackIds = tracks.map { it.id },
                     titles = tracks.map { it.title },
                     artists = tracks.map { it.artists.joinToString(" · ") { artist -> artist.name } },
-                    albumArtPaths = tracks.map { it.album?.artPath }
+                    albumArtPaths = tracks.map { it.album?.artPath },
+                    albums = tracks.map { it.album?.title }
                 )
             }
         }
@@ -185,7 +187,8 @@ class ArtistDetailViewModel(
                     trackIds = tracks.map { it.id },
                     titles = tracks.map { it.title },
                     artists = tracks.map { it.artists.joinToString(" · ") { artist -> artist.name } },
-                    albumArtPaths = tracks.map { it.album?.artPath }
+                    albumArtPaths = tracks.map { it.album?.artPath },
+                    albums = tracks.map { it.album?.title }
                 )
             }
         }

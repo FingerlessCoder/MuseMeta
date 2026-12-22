@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
@@ -23,8 +24,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -35,6 +34,8 @@ class MusicService : MediaSessionService(), KoinComponent {
     private val playerController: MusicPlayerController by inject()
 
     private var mediaSession: MediaSession? = null
+    private var sessionActivityPendingIntent: PendingIntent? = null
+    private var lastNotificationKey: String? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     @OptIn(UnstableApi::class)
@@ -51,8 +52,12 @@ class MusicService : MediaSessionService(), KoinComponent {
 
         val intentFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val sessionActivityPendingIntent = PendingIntent.getActivity(this, 0, targetIntent, intentFlags)
+        this.sessionActivityPendingIntent = sessionActivityPendingIntent
 
-        mediaSession = MediaSession.Builder(this, player)
+        // Route Android media-session controls through MusicPlayerController so
+        // system/notification buttons respect the group-playback command gate.
+        val sessionPlayer = playerController.getMediaSessionPlayer() ?: player
+        mediaSession = MediaSession.Builder(this, sessionPlayer)
             .setCallback(MySessionCallback())
             .setSessionActivity(sessionActivityPendingIntent)
             .build()
@@ -65,10 +70,10 @@ class MusicService : MediaSessionService(), KoinComponent {
         updateCustomLayout()
 
         serviceScope.launch {
-            playerController.playbackState
-                .map { it.playbackMode }
-                .distinctUntilChanged()
-                .collect { updateCustomLayout() }
+            playerController.playbackState.collect {
+                updateCustomLayout()
+                updateNotification()
+            }
         }
     }
 
@@ -116,32 +121,86 @@ class MusicService : MediaSessionService(), KoinComponent {
     private fun buildTrackNotification(contentIntent: PendingIntent? = null): Notification {
         val player = playerController.getPlayer()
         val mediaItem = player?.currentMediaItem
-        val title = mediaItem?.mediaMetadata?.title?.toString()
+        val metadata = mediaItem?.mediaMetadata
+        val title = metadata?.title?.toString()
             ?: getString(R.string.app_name)
-        val artist = mediaItem?.mediaMetadata?.artist?.toString()
+        val artist = metadata?.artist?.toString()
             ?: "Tap to play music"
+        val album = metadata?.albumTitle?.toString()?.takeIf { it.isNotBlank() }
+        val contentText = if (album != null) "$artist · $album" else artist
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_music)
             .setContentTitle(title)
-            .setContentText(artist)
+            .setContentText(contentText)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
 
-        val dynamicArtwork = mediaItem?.mediaMetadata?.artworkData
-        if (dynamicArtwork != null) {
-            val bitmapArtwork = android.graphics.BitmapFactory.decodeByteArray(dynamicArtwork, 0, dynamicArtwork.size)
-            if (bitmapArtwork != null && !bitmapArtwork.isRecycled) {
-                builder.setLargeIcon(bitmapArtwork)
+        val artworkPath = metadata?.artworkUri?.path
+        val artworkBitmap = artworkPath
+            ?.takeIf { it.isNotBlank() }
+            ?.let { path -> runCatching { BitmapFactory.decodeFile(path) }.getOrNull() }
+            ?: metadata?.artworkData?.let { data ->
+                runCatching { BitmapFactory.decodeByteArray(data, 0, data.size) }.getOrNull()
             }
+        if (artworkBitmap != null && !artworkBitmap.isRecycled) {
+            builder.setLargeIcon(artworkBitmap)
         }
+
+        builder.addAction(
+            android.R.drawable.ic_media_previous,
+            "Previous",
+            serviceActionPendingIntent(ACTION_SKIP_PREVIOUS, 1)
+        )
+        val isPlaying = playerController.playbackState.value.isPlaying
+        builder.addAction(
+            if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+            if (isPlaying) "Pause" else "Play",
+            serviceActionPendingIntent(ACTION_PLAY_PAUSE, 2)
+        )
+        builder.addAction(
+            android.R.drawable.ic_media_next,
+            "Next",
+            serviceActionPendingIntent(ACTION_SKIP_NEXT, 3)
+        )
 
         if (contentIntent != null) {
             builder.setContentIntent(contentIntent)
         }
 
         return builder.build()
+    }
+
+    private fun serviceActionPendingIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(this, MusicService::class.java).setAction(action)
+        return PendingIntent.getService(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    private fun updateNotification() {
+        val player = playerController.getPlayer() ?: return
+        val metadata = player.currentMediaItem?.mediaMetadata
+        val state = playerController.playbackState.value
+        val key = listOf(
+            metadata?.title?.toString(),
+            metadata?.artist?.toString(),
+            metadata?.albumTitle?.toString(),
+            metadata?.artworkUri?.toString(),
+            state.isPlaying,
+            state.playbackMode,
+            state.currentTrackId
+        ).joinToString("|")
+        if (key == lastNotificationKey) return
+        lastNotificationKey = key
+        val notification = buildTrackNotification(sessionActivityPendingIntent)
+        val manager = getSystemService(NotificationManager::class.java)
+        manager?.notify(NOTIFICATION_ID, notification)
     }
 
     // ── Safe layout generation tracking custom metadata parameters completely ──

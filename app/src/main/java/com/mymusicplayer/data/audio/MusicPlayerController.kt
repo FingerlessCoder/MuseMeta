@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.mymusicplayer.data.audio.EqRenderersFactory
@@ -58,7 +59,8 @@ sealed interface PlaybackCommand {
         val trackIds: List<Long>? = null,
         val titles: List<String?>? = null,
         val artists: List<String?>? = null,
-        val albumArtPaths: List<String?>? = null
+        val albumArtPaths: List<String?>? = null,
+        val albums: List<String?>? = null
     ) : PlaybackCommand
 
     data object TogglePlayPause : PlaybackCommand
@@ -66,6 +68,7 @@ sealed interface PlaybackCommand {
     data object SkipNext : PlaybackCommand
     data object SkipPrevious : PlaybackCommand
     data class JumpToQueueIndex(val index: Int) : PlaybackCommand
+    data object CyclePlaybackMode : PlaybackCommand
     data object ClearQueue : PlaybackCommand
 }
 
@@ -76,6 +79,7 @@ data class CurrentQueueItem(
     val filePath: String,
     val title: String?,
     val artist: String?,
+    val album: String? = null,
     val albumArtPath: String?
 )
 
@@ -191,6 +195,7 @@ class MusicPlayerController(
     private data class CachedTrackInfo(
         val title: String?,
         val artist: String?,
+        val albumTitle: String? = null,
         val albumArtPath: String?
     )
     private val trackInfoCache = mutableMapOf<Long, CachedTrackInfo>()
@@ -275,14 +280,16 @@ class MusicPlayerController(
         trackId: Long? = null,
         title: String? = null,
         artist: String? = null,
-        albumArtPath: String? = null
+        albumArtPath: String? = null,
+        album: String? = null
     ) {
         playFromQueue(
             listOf(trackPath), 0,
             trackId?.let { listOf(it) },
             titles = title?.let { listOf(it) },
             artists = artist?.let { listOf(it) },
-            albumArtPaths = albumArtPath?.let { listOf(it) }
+            albumArtPaths = albumArtPath?.let { listOf(it) },
+            albums = album?.let { listOf(it) }
         )
     }
 
@@ -294,6 +301,7 @@ class MusicPlayerController(
         titles: List<String?>? = null,
         artists: List<String?>? = null,
         albumArtPaths: List<String?>? = null,
+        albums: List<String?>? = null,
         autoPlay: Boolean = true,
         startPositionMs: Long = 0L
     ) {
@@ -304,7 +312,8 @@ class MusicPlayerController(
                     trackIds = trackIds,
                     titles = titles,
                     artists = artists,
-                    albumArtPaths = albumArtPaths
+                    albumArtPaths = albumArtPaths,
+                    albums = albums
                 )
             )
         ) return
@@ -339,6 +348,7 @@ class MusicPlayerController(
             trackInfoCache[id] = CachedTrackInfo(
                 title = titles?.getOrNull(index),
                 artist = artists?.getOrNull(index),
+                albumTitle = albums?.getOrNull(index),
                 albumArtPath = albumArtPaths?.getOrNull(index)
             )
         }
@@ -361,6 +371,7 @@ class MusicPlayerController(
             val metadata = MediaMetadata.Builder()
                 .setTitle(titles?.getOrNull(index))
                 .setArtist(artists?.getOrNull(index))
+                .setAlbumTitle(albums?.getOrNull(index))
                 .setArtworkUri(artworkUri)
                 .build()
 
@@ -467,15 +478,26 @@ class MusicPlayerController(
     }
 
     fun cyclePlaybackMode() {
+        if (intercept(PlaybackCommand.CyclePlaybackMode)) return
+        cyclePlaybackModeLocally()
+    }
+
+    /** Applies the next playback mode to the local player (used by group sync). */
+    fun cyclePlaybackModeLocally() {
         val currentMode = _playbackState.value.playbackMode
         val nextMode = PlaybackMode.entries[(currentMode.ordinal + 1) % PlaybackMode.entries.size]
-        _playbackState.value = _playbackState.value.copy(playbackMode = nextMode)
+        applyPlaybackMode(nextMode)
+    }
+
+    /** Applies an explicit playback mode to the local player and persists it. */
+    fun applyPlaybackMode(mode: PlaybackMode) {
+        _playbackState.value = _playbackState.value.copy(playbackMode = mode)
         timerScope.launch {
-            settingsDataStore.setPlaybackMode(nextMode.name)
+            settingsDataStore.setPlaybackMode(mode.name)
             withContext(Dispatchers.Main) {
                 val player = exoPlayer ?: return@withContext
-                player.shuffleModeEnabled = nextMode == PlaybackMode.SHUFFLE
-                player.repeatMode = when (nextMode) {
+                player.shuffleModeEnabled = mode == PlaybackMode.SHUFFLE
+                player.repeatMode = when (mode) {
                     PlaybackMode.SHUFFLE -> Player.REPEAT_MODE_ALL
                     PlaybackMode.LIST -> Player.REPEAT_MODE_ALL
                     PlaybackMode.SINGLE -> Player.REPEAT_MODE_ONE
@@ -522,15 +544,15 @@ class MusicPlayerController(
             artists = cached.artist?.let { a ->
                 a.split(" · ").map { com.mymusicplayer.domain.model.Artist(id = 0, name = it.trim()) }
             } ?: emptyList(),
-            album = cached.albumArtPath?.let { artPath ->
+            album = if (cached.albumTitle != null || cached.albumArtPath != null) {
                 com.mymusicplayer.domain.model.Album(
                     id = 0,
-                    title = "",
+                    title = cached.albumTitle ?: "",
                     albumArtist = null,
                     year = null,
-                    artPath = artPath
+                    artPath = cached.albumArtPath
                 )
-            },
+            } else null,
             duration = 0L,
             filePath = path,
             fileSize = 0L,
@@ -551,6 +573,57 @@ class MusicPlayerController(
     }
 
     fun getPlayer(): ExoPlayer? = exoPlayer
+
+    /**
+     * Player wrapper for [androidx.media3.session.MediaSession] whose transport
+     * controls route through this controller's command gate. This keeps Android
+     * media-session controls (notification, lock screen, system media picker) in
+     * sync with group playback instead of mutating ExoPlayer behind the group's back.
+     */
+    fun getMediaSessionPlayer(): Player? {
+        val raw = exoPlayer ?: return null
+        return object : ForwardingPlayer(raw) {
+            override fun play() {
+                if (!super.isPlaying) this@MusicPlayerController.togglePlayPause()
+            }
+
+            override fun pause() {
+                if (super.isPlaying) this@MusicPlayerController.togglePlayPause()
+            }
+
+            override fun setPlayWhenReady(playWhenReady: Boolean) {
+                if (playWhenReady) play() else pause()
+            }
+
+            override fun seekTo(positionMs: Long) {
+                this@MusicPlayerController.seekTo(positionMs)
+            }
+
+            override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+                if (mediaItemIndex == super.currentMediaItemIndex) {
+                    this@MusicPlayerController.seekTo(positionMs)
+                } else {
+                    this@MusicPlayerController.jumpToQueueIndex(mediaItemIndex)
+                }
+            }
+
+            override fun seekToNext() {
+                this@MusicPlayerController.skipToNext()
+            }
+
+            override fun seekToPrevious() {
+                this@MusicPlayerController.skipToPrevious()
+            }
+
+            override fun seekToNextMediaItem() {
+                this@MusicPlayerController.skipToNext()
+            }
+
+            override fun seekToPreviousMediaItem() {
+                this@MusicPlayerController.skipToPrevious()
+            }
+        }
+    }
 
     // ── Low-level transport helpers for synchronised (group) playback ──
 
@@ -647,6 +720,7 @@ class MusicPlayerController(
             filePath = path,
             title = item.mediaMetadata.title?.toString(),
             artist = item.mediaMetadata.artist?.toString(),
+            album = item.mediaMetadata.albumTitle?.toString(),
             albumArtPath = item.mediaMetadata.artworkUri?.path
         )
     }
@@ -689,6 +763,7 @@ class MusicPlayerController(
                     MediaMetadata.Builder()
                         .setTitle(track.title)
                         .setArtist(track.artists.joinToString(" · ") { it.name })
+                        .setAlbumTitle(track.album?.title)
                         .setArtworkUri(artworkUri)
                         .build()
                 )
@@ -700,6 +775,7 @@ class MusicPlayerController(
             trackInfoCache[track.id] = CachedTrackInfo(
                 title = track.title,
                 artist = track.artists.joinToString(" · ") { it.name },
+                albumTitle = track.album?.title,
                 albumArtPath = track.album?.artPath
             )
         }
