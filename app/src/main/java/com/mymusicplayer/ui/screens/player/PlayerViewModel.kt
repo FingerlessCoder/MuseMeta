@@ -3,6 +3,7 @@ package com.mymusicplayer.ui.screens.player
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import android.content.Context
+import android.util.Log
 import com.mymusicplayer.data.audio.MusicPlayerController
 import com.mymusicplayer.data.audio.PlaybackMode
 import com.mymusicplayer.data.lyrics.LrcParser
@@ -101,6 +102,10 @@ class PlayerViewModel(
                     )
 
                     val cachedInfo = musicPlayerController.getCachedTrackInfo(trackId)
+                    Log.d(
+                        "PlayerVM",
+                        "Resolve trackId=$trackId dbTrack=${dbTrack != null} cachedInfo=${cachedInfo != null} title=${cachedInfo?.title} queueSize=${state.queueSize}"
+                    )
                     dbTrack ?: cachedInfo
                 } else {
                     _uiState.value.currentTrack
@@ -120,6 +125,12 @@ class PlayerViewModel(
                     sleepTimerMinutes = _uiState.value.sleepTimerMinutes
                 )
 
+                if (currentTrack == null && state.currentTrackId != null) {
+                    Log.w(
+                        "PlayerVM",
+                        "Mini player hidden: currentTrack NULL for currentTrackId=${state.currentTrackId}"
+                    )
+                }
                 if (newTrackId != null && currentTrack != null) {
                     checkCachedLyrics(currentTrack)
                 }

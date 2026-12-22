@@ -576,15 +576,23 @@ class MusicPlayerController(
     fun applyTransport(positionMs: Long, shouldPlay: Boolean) {
         val player = exoPlayer ?: return
         if (player.mediaItemCount == 0) return
+        val beforePos = player.currentPosition
         val clamped = clampSeekPosition(player, positionMs)
         val target = clamped ?: positionMs.coerceAtLeast(0L)
         if (player.playbackParameters.speed != 1.0f) {
             player.playbackParameters = PlaybackParameters(1.0f)
         }
-        if (abs(player.currentPosition - target) > TRANSPORT_SEEK_TOLERANCE_MS) {
+        val seeked = abs(beforePos - target) > TRANSPORT_SEEK_TOLERANCE_MS
+        if (seeked) {
             player.seekTo(target)
         }
         if (shouldPlay) player.play() else player.pause()
+        Log.d(
+            TAG,
+            "applyTransport target=$target before=$beforePos seeked=$seeked shouldPlay=$shouldPlay " +
+                "state=${player.playbackState} isPlaying=${player.isPlaying} " +
+                "speed=${player.playbackParameters.speed} mediaItemCount=${player.mediaItemCount}"
+        )
         updateState()
     }
 

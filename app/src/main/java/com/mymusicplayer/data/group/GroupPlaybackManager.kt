@@ -927,6 +927,12 @@ class GroupPlaybackManager(
         if (message.trackToken != null && message.trackToken != info?.transferId) return
         if (message.action != TransportAction.STOP && info == null) return
         val localExecuteAt = GroupSyncMath.hostToLocal(message.executeAtEpochMs, clockOffsetMs)
+        val now = System.currentTimeMillis()
+        Log.d(
+            TAG,
+            "[follower] transport ${message.action} pos=${message.positionMs} playAfter=${message.isPlayingAfter} " +
+                "in ${localExecuteAt - now}ms (offset=$clockOffsetMs)"
+        )
         val label = when (message.action) {
             TransportAction.PLAY -> if (message.positionMs == 0L) "Starting playback" else "Resuming"
             TransportAction.PAUSE -> "Pausing"
@@ -954,7 +960,10 @@ class GroupPlaybackManager(
     private fun ensureFollowerPrepared() {
         val info = announcedTrack ?: return
         val path = followerLocalPath ?: return
-        if (preparedTransferId == info.transferId && File(path).exists()) return
+        if (preparedTransferId == info.transferId && File(path).exists()) {
+            Log.d(TAG, "[follower] prepare skipped (already ready) transfer=${info.transferId}")
+            return
+        }
         val syntheticId = GroupProtocol.SYNTHETIC_TRACK_ID_BASE +
             (info.transferId.hashCode().toLong() and 0x3FFF_FFFFL)
         controller.runBypassingGate {
@@ -971,6 +980,12 @@ class GroupPlaybackManager(
         }
         preparedTransferId = info.transferId
         activeLocalItemPath = path
+        Log.d(
+            TAG,
+            "[follower] prepared transfer=${info.transferId} syntheticId=$syntheticId path=$path " +
+                "cached=${controller.getCachedTrackInfo(syntheticId) != null} " +
+                "playerState=${controller.playbackState.value.let { "${it.currentTrackId}/${it.duration}" }}"
+        )
     }
 
     private fun applyFollowerTransport(message: TransportCommandMessage) {
@@ -981,6 +996,8 @@ class GroupPlaybackManager(
         if (message.action != TransportAction.STOP && preparedTransferId != announcedTrack?.transferId) {
             ensureFollowerPrepared()
         }
+        val beforePos = controller.getCurrentPosition()
+        val beforePlaying = controller.playbackState.value.isPlaying
         when (message.action) {
             TransportAction.PLAY -> controller.runBypassingGate {
                 controller.applyTransport(message.positionMs, true)
@@ -997,6 +1014,13 @@ class GroupPlaybackManager(
         val stopped = message.action == TransportAction.STOP
         val playingAfter = !stopped && message.isPlayingAfter
         tightAlignUntilMs = if (playingAfter) System.currentTimeMillis() + 3_000L else 0L
+        Log.d(
+            TAG,
+            "[follower] applied ${message.action} target=${message.positionMs} " +
+                "posBefore=$beforePos playingBefore=$beforePlaying " +
+                "-> posAfter=${controller.getCurrentPosition()} playing=${controller.playbackState.value.isPlaying} " +
+                "trackId=${controller.playbackState.value.currentTrackId} tightUntil=${tightAlignUntilMs - System.currentTimeMillis()}ms"
+        )
         if (stopped) {
             preparedTransferId = null
             followerLocalPath = null
@@ -1025,6 +1049,10 @@ class GroupPlaybackManager(
             fileSize = message.fileSize
         )
         val previous = announcedTrack
+        Log.d(
+            TAG,
+            "[follower] announce transfer=${info.transferId} title='${info.title}' prev=${previous?.transferId}"
+        )
         if (previous != null && previous.transferId != info.transferId) {
             // Host moved to another track: silence the old local copy until the new one is scheduled.
             controller.runBypassingGate {
@@ -1147,6 +1175,12 @@ class GroupPlaybackManager(
         )
         val localPosition = controller.getCurrentPosition()
         val localPlaying = controller.playbackState.value.isPlaying
+        Log.d(
+            TAG,
+            "[follower] beat play=${message.isPlaying} expected=$expected local=$localPosition " +
+                "error=${localPosition - expected} localPlaying=$localPlaying " +
+                "tight=${now < tightAlignUntilMs} trackId=${controller.playbackState.value.currentTrackId}"
+        )
 
         if (message.isPlaying) {
             if (!localPlaying) {
